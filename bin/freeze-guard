@@ -1,0 +1,70 @@
+#!/bin/bash
+# freeze-guard <pid>: while <pid> (a vodka-play session) lives, a frozen kernel or a stuck /home saves its log and reboots.
+# As root. Runs from a copy in RAM, so a stuck /home cannot stop it. On leaving, the kernel settings go back as they were.
+#   detectors: stuck CPU, task stuck 120 s, RCU stall, oops -> panic -> the log's end into EFI pstore -> reboot after 10 s
+#   card:      a bench's gpu.csv not growing for 30 s with the game alive -> every stuck thread's kernel stack into the
+#              log; still not growing 60 s later -> the same panic (a hung driver needs the reboot anyway)
+#   /home:     a small synced write every 10 s; none finished for 60 s -> the same panic, by sysrq
+# Log on the system disk: /var/log/vodka-freeze/<time>.{kmsg,state,stacks}. After a reboot: /var/lib/systemd/pstore.
+#   GUARD_DRY=1     says what it would do instead of the panic, and leaves the kernel settings alone
+#   GUARD_CSV       the card log watched (none: the card is not watched)
+#   GUARD_PROBE     file written by the /home check
+set -u
+[ "$(id -u)" = 0 ] || { echo "freeze-guard: needs root" >&2; exit 1; }
+pid=${1:?pid}; user=${SUDO_USER:-root}
+RUN=/run/freeze-guard-$pid; mkdir -p -m 700 $RUN
+if [ "${GUARD_COPY:-}" != 1 ]; then
+    cp "$(readlink -f "$0")" $RUN/guard.sh; cd /; GUARD_COPY=1 exec bash $RUN/guard.sh "$pid"
+fi
+PROBE=${GUARD_PROBE:-$(getent passwd "$user" | cut -d: -f6)/.cache/.freeze-guard}
+OUT=/var/log/vodka-freeze; mkdir -p $OUT; N=$OUT/$(date +%Y%m%d-%H%M%S)
+SET="kernel.watchdog=1 kernel.softlockup_panic=1 kernel.hardlockup_panic=1 kernel.hung_task_panic=1 kernel.panic_on_rcu_stall=1 kernel.panic_on_oops=1 kernel.panic=10"
+old=; for kv in $SET; do old="$old ${kv%%=*}=$(sysctl -n "${kv%%=*}")"; done
+dmesg -w --time-format iso > "$N.kmsg" & k=$!
+back() { kill $k 2>/dev/null; [ "${GUARD_DRY:-}" = 1 ] || for kv in $old; do sysctl -qw "$kv"; done; rm -rf "$PROBE" "$RUN"; echo "$(date +%T) off" >> "$N.state"; }
+trap back EXIT; trap 'exit 0' TERM INT
+[ "${GUARD_DRY:-}" = 1 ] || for kv in $SET; do sysctl -qw "$kv" || echo "not set: $kv" >> "$N.state"; done
+echo "$(date +%T) on for $pid; before:$old" >> "$N.state"
+: > $RUN/ok
+probe() { ( echo "$SECONDS" | dd of="$PROBE" conv=fsync status=none && : > $RUN/ok ) & p=$!; }
+# Seconds since the card last answered a running bench; 0 with none. Nothing here reads a command line: that takes the
+# process's memory lock, which a hung game can hold.
+card_age() {
+    local f=${GUARD_CSV:-} q
+    [ -s "$f" ] && f=$(readlink -f "$f") || { echo 0; return; }
+    # only while the nvidia-smi writing it lives: a run that ended is not a hung card
+    for q in $(pgrep -x nvidia-smi); do
+        [ "$(readlink "/proc/$q/fd/1")" = "$f" ] && { echo $(( $(date +%s) - $(stat -c %Y "$f") )); return; }
+    done
+    echo 0
+}
+stacks() {
+    { echo "=== $(date +%T) $1"
+      for s in /proc/[0-9]*/task/[0-9]*/stack; do
+          d=${s%/stack}; k=$(cat "$s" 2>/dev/null); [ -n "$k" ] || continue
+          case $k in *nvidia*|*nv_rs*|*xfs*|*md_*|*raid1*|*blk_*|*nvme*|*rwsem*|*mutex*|*mmap*) ;; *) continue ;; esac
+          echo "--- $d $(cat "$d/comm" 2>/dev/null) $(awk '/^State/ {print $2}' "$d/status" 2>/dev/null) cpu $(awk '{print $39}' "$d/stat" 2>/dev/null)"; echo "$k"
+      done; } > "$N.stacks.$1" 2>/dev/null
+    sync "$N.stacks.$1"
+}
+# $1: why. What is stuck goes to the kernel log too (w: blocked tasks, l: what each CPU runs), then the panic keeps its end.
+reboot_saving_log() {
+    echo "$(date +%T) $1: rebooting" >> "$N.state"; sync "$N.state"
+    [ "${GUARD_DRY:-}" = 1 ] && { echo "would reboot: $1"; exit 0; }
+    echo w > /proc/sysrq-trigger; echo l > /proc/sysrq-trigger; sleep 3; sync "$N.kmsg"
+    [ "$2" = disk ] || { echo s > /proc/sysrq-trigger; sleep 5; echo u > /proc/sysrq-trigger; sleep 5; }
+    echo c > /proc/sysrq-trigger
+}
+probe; i=0 seen=0
+while [ -d "/proc/$pid" ]; do
+    i=$((i+1))
+    t=; for d in /sys/class/nvme/nvme*; do for h in "$d"/hwmon*/temp1_input; do [ -f "$h" ] && t="$t${d##*/}=$(( $(cat "$h") / 1000 ))C "; done; done
+    age=$(( $(date +%s) - $(stat -c %Y $RUN/ok) )) card=$(card_age)
+    echo "$(date +%T) $t$(awk '$3 ~ /^nvme[0-9]+n1$/ {printf "%s:w%s,q%s ", $3, $8, $12}' /proc/diskstats)home:${age}s card:${card}s stuck:$(ps -eo stat=,comm= | awk '$1 ~ /^D/ {printf "%s,", $2}')" >> "$N.state"
+    if [ $age -ge 30 ] || [ $card -ge 30 ]; then [ $seen = 1 ] || { seen=1; stacks first; }; else seen=0; fi
+    [ $age -lt 60 ] || { stacks last; reboot_saving_log "no write to $PROBE finished for ${age}s" disk; }
+    [ $card -lt 90 ] || { stacks last; reboot_saving_log "the card has not answered for ${card}s" card; }
+    [ $((i % 5)) = 0 ] && { kill -0 $p 2>/dev/null || probe; }
+    [ $((i % 10)) = 0 ] && sync "$N.state"
+    sleep 2
+done

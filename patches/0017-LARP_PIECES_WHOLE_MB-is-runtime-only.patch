@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theolindqvistcode <366216606+theolindqvistcode@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 08:31:06 +0000
+Subject: [PATCH 17/28] LARP_PIECES_WHOLE_MB is runtime-only
+
+It sizes memory, not pipeline descriptions, so changing it keeps the
+pipeline cache.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/larp-gpu/src/pipeline/manifest.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 113a7f8..223ea1c 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -243,6 +243,8 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_PATCH_WAITS",
+     // Loader: runs insertq natively where it first faults, not a shader.
+     "LARP_PATCH_INSERTQ",
++    // The size of whole buffers for streamed geometry: memory, not descriptions.
++    "LARP_PIECES_WHOLE_MB",
+ ];
+ /// Nor do those with these prefixes.
+ const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

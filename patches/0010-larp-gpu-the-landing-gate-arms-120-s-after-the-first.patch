@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 10/28] larp-gpu: the landing gate arms 120 s after the first
+ streamed read
+
+---
+ crates/larp-gpu/src/mips.rs | 29 ++++++++++++-----------------
+ 1 file changed, 12 insertions(+), 17 deletions(-)
+
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 4def8fa..acf0153 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -717,13 +717,14 @@ static UNLANDED_BYTES: AtomicU64 = AtomicU64::new(0);
+ static LAND_HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+ /// The longest a read is held.
+ const LAND_LONGEST: std::time::Duration = std::time::Duration::from_millis(50);
+-/// The gate holds nothing while a load is on (the title does not take its
+-/// reads ending late then): it is armed once this many frames in a row had
+-/// less than [`LAND_LOAD`] bytes still to land, and disarmed by a frame with more.
+-const LAND_CALM_FRAMES: u64 = 600;
+-const LAND_LOAD: u64 = 384 << 20;
+-static LAND_CALM: AtomicU64 = AtomicU64::new(0);
+-static LAND_LOADED: AtomicU64 = AtomicU64::new(0);
++/// The gate holds nothing until this long after the first streamed read:
++/// the title does not take its reads ending late while the world loads.
++const LAND_ARM: std::time::Duration = std::time::Duration::from_secs(120);
++static LAND_FIRST: OnceLock<std::time::Instant> = OnceLock::new();
++
++fn land_armed() -> bool {
++    LAND_FIRST.get().is_some_and(|t| t.elapsed() >= LAND_ARM)
++}
+ 
+ /// A frame's allowance in bytes, or 0: the gate is off.
+ fn land_allowance() -> u64 {
+@@ -741,13 +742,6 @@ fn land_frame() {
+     if g.0 != frame {
+         *g = (frame, 0);
+         drop(g);
+-        // Calm is counted from the first load on: the menu before it is calm too.
+-        if UNLANDED_BYTES.load(Relaxed) >= LAND_LOAD {
+-            LAND_LOADED.store(1, Relaxed);
+-            LAND_CALM.store(0, Relaxed);
+-        } else if LAND_LOADED.load(Relaxed) != 0 {
+-            LAND_CALM.fetch_add(1, Relaxed);
+-        }
+         LAND_WOKE.notify_all();
+         if frame % 2048 == 0 {
+             let [held, at_limit, longest_us] = std::array::from_fn(|i| LAND_HELD[i].load(Relaxed));
+@@ -756,7 +750,7 @@ fn land_frame() {
+                 at_limit,
+                 longest_ms = longest_us / 1000,
+                 unlanded_mb = UNLANDED_BYTES.load(Relaxed) >> 20,
+-                calm_frames = LAND_CALM.load(Relaxed),
++                armed = land_armed(),
+                 "mip landing gate: reads held for a later frame"
+             );
+         }
+@@ -771,7 +765,7 @@ pub fn admit(into: &Destination) {
+     let floor = land_allowance();
+     let Destination::Buffer(hold) = into else { return };
+     let len = hold.len as u64;
+-    if floor == 0 || len == 0 || LAND_CALM.load(Relaxed) < LAND_CALM_FRAMES {
++    if floor == 0 || len == 0 || !land_armed() {
+         return;
+     }
+     let began = std::time::Instant::now();
+@@ -780,7 +774,7 @@ pub fn admit(into: &Destination) {
+     loop {
+         let allowance = floor.max(UNLANDED_BYTES.load(Relaxed) / 6);
+         let waited = began.elapsed();
+-        if g.1 == 0 || g.1 + len <= allowance || waited >= LAND_LONGEST || LAND_CALM.load(Relaxed) < LAND_CALM_FRAMES {
++        if g.1 == 0 || g.1 + len <= allowance || waited >= LAND_LONGEST {
+             g.1 += len;
+             if held {
+                 LAND_HELD[0].fetch_add(1, Relaxed);
+@@ -1108,6 +1102,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+         };
+         let at = memory.at;
+         UNLANDED_BYTES.fetch_add(memory.len as u64, Relaxed);
++        LAND_FIRST.get_or_init(std::time::Instant::now);
+         m.buffers.insert(
+             at as usize,
+             Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },

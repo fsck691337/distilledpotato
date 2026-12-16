@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH 23/28] dstorage: keep up to 32 GiB of decoded zlib blocks
+ where there is RAM for it
+
+---
+ .../src/modules/dstorage/inflate_cache.rs         | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/crates/larp-hle/src/modules/dstorage/inflate_cache.rs b/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+index b566bb4..d84a468 100644
+--- a/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
++++ b/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+@@ -48,7 +48,7 @@ impl Shard {
+         if cost > budget || self.data.contains_key(&key) {
+             return;
+         }
+-        while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
++        while self.used + cost > budget || self.order.len() >= most_entries(budget) {
+             let Some(old) = self.order.pop_front() else {
+                 return;
+             };
+@@ -68,9 +68,18 @@ impl Shard {
+     }
+ }
+ 
++/// The most entries a shard of `budget` bytes keeps: [`MAX_ENTRIES`], or with
++/// a large budget enough to fill it with the archives' 64 KiB blocks.
++fn most_entries(budget: usize) -> usize {
++    MAX_ENTRIES.max(budget / (32 << 10))
++}
++
++/// (From 36 GiB on the decoded blocks of everywhere the title has been are
++/// kept, not a working set: all but 28 GiB, 32 GiB at most. Only what was
++/// read takes memory; the title itself stays under 20 GiB.)
+ fn budget_mb(ram: Option<u64>) -> usize {
+     match ram {
+-        Some(48..) => 768,
++        Some(ram @ 36..) => (ram as usize - 28).min(32) << 10,
+         Some(24..) => 512,
+         Some(15..) => 192,
+         _ => 0,
+@@ -88,7 +97,7 @@ fn budget() -> usize {
+             .ok()
+             .and_then(|s| s.parse::<usize>().ok())
+             .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
+-            .min(2048);
++            .min(64 << 10);
+         tracing::info!(mb, "dstorage: decoded zlib working set");
+         mb * MIB / SHARDS
+     })

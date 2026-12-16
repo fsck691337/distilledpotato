@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 05/28] larp-gpu: LARP_ALIAS_TILED=wine lays the alias pool out
+ tiled under Wine
+
+---
+ crates/larp-gpu/src/poolheap.rs | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/crates/larp-gpu/src/poolheap.rs b/crates/larp-gpu/src/poolheap.rs
+index ac5dfec..2478dd2 100644
+--- a/crates/larp-gpu/src/poolheap.rs
++++ b/crates/larp-gpu/src/poolheap.rs
+@@ -679,7 +679,11 @@ fn try_layout(
+     let tier = options.TiledResourcesTier.0;
+     // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
+     // until they are tried, CONTRIBUTING.md Rule 2.)
+-    let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
++    let tiled = alias_tiled()
++        && one_heap
++        && tier >= D3D12_TILED_RESOURCES_TIER_2.0
++        && !host.is_amd()
++        && (!crate::host::on_wine() || alias_tiled_on_wine());
+     let mut ones: Vec<One> = Vec::new();
+     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+     // Each member's pages, in address order, each once.
+@@ -1197,6 +1201,18 @@ fn alias_tiled() -> bool {
+     })
+ }
+ 
++/// `LARP_ALIAS_TILED=wine`: the tiled layout under Wine too (untried there by default).
++fn alias_tiled_on_wine() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_ALIAS_TILED").is_ok_and(|v| v.trim().eq_ignore_ascii_case("wine"));
++        if on {
++            tracing::info!("alias pool: tiled layout under Wine (LARP_ALIAS_TILED=wine)");
++        }
++        on
++    })
++}
++
+ /// Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH`
+ /// (`LARP_RESIDENCY_ALIAS_POOL`: unset or anything but `0` is on), on every card.
+ fn alias_pool_high() -> bool {

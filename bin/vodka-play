@@ -1,0 +1,139 @@
+#!/bin/bash
+# vodka-play: the game with nothing else on the card. The desktop goes away, nvdriver (bin/driver-update) and a bare KWin
+# session on tty8 come up, the game runs with vodka-run's play settings, and the normal driver and desktop come back when it ends.
+#   vodka-play x        Series X profile: a locked 30, no frame generation
+#   vodka-play          Series S profile: 30 doubled to 60
+#   vodka-play check    says what is missing; changes nothing
+#   vodka-play stop     closes the game cleanly, from another terminal or over ssh
+#   vodka-play status
+# VODKA_DRIVER=stock    the same session on NVIDIA's own driver
+# VODKA_GUARD=0         without freeze-guard, which reboots a PC whose kernel or home disk hangs
+# VODKA_DESKTOP         SDDM session logged back in (default plasma.desktop)
+# Any LARP_* or VODKA_* variable reaches the game. Logs: $XDG_RUNTIME_DIR/vodka-play/{play,session,kwin,dmesg}.log
+set -uo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+STATE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/vodka-play"
+DRV="$(readlink -f "$HOME/Games")/vodka-driver"; MOD="$DRV/$(uname -r)" V=620.85.02
+BDF=${VODKA_GPU:-$(lspci -Dn -d 10de: | awk '$2 ~ /^030[02]:/ {print $1; exit}')}
+BAD='Xid|rpc timeout|nvidia-modeset: ERROR|NVRM:.*(fail|timed out)|BUG:|Oops'
+
+check() {
+    local n=0 c id; no() { echo "missing: $*"; n=1; }
+    for c in kwin_wayland umu-run xdotool setpriv lspci loginctl; do command -v $c > /dev/null || no "$c"; done
+    sudo -n true 2> /dev/null || no "sudo without a password (the driver is switched with nobody there to type it)"
+    [ "$(loginctl show-user "$(id -un)" -p Linger --value 2> /dev/null)" = yes ] || no "lingering, so this outlives the desktop: sudo loginctl enable-linger $(id -un)"
+    [ -f "${VODKA_DIR:-$HOME/Games/Vodka}/vodka.exe" ] || no "a build in ${VODKA_DIR:-$HOME/Games/Vodka} (vodka-update)"
+    [ -e "${LARP_GAME_EXE:-$HOME/Games/rom}" ] || no "your legal ROM at ${LARP_GAME_EXE:-$HOME/Games/rom}"
+    [ -f "$ROOT/tools/rmspill/rmspill.so" ] || no "tools/rmspill/rmspill.so (CLAUDE.md has the line that builds it)"
+    [ -n "$BDF" ] || no "an NVIDIA card"
+    (( ($(cat /proc/sys/kernel/tainted) & 128) == 0 )) || no "a clean kernel: it has had an oops, reboot first"
+    if [ "${VODKA_DRIVER:-}" != stock ]; then
+        for c in nvidia_rs nvidia_rs_modeset_bridge nvidia-modeset nvidia-drm; do [ -f "$MOD/$c.ko" ] || { no "the driver for kernel $(uname -r): bin/driver-update"; break; }; done
+        [ "$(modinfo -F version nvidia 2> /dev/null)" = $V ] || no "NVIDIA $V (installed: $(modinfo -F version nvidia 2> /dev/null || echo none))"
+        grep -qs '\[none\]' /sys/kernel/security/lockdown || [ ! -e /sys/kernel/security/lockdown ] || no "a kernel that takes unsigned modules (Secure Boot is on)"
+        id=$(lspci -n -s "${BDF:-0}" | grep -oE '10de:[0-9a-f]{4}' | head -1)
+        case $id in 10de:2206|10de:220a|10de:2216) ;; *) echo "note: $id is not an RTX 3080: this driver build is untested on it" ;; esac
+    fi
+    [ $n = 0 ] && echo "ready"; return $n
+}
+health() {
+    (( ($(cat /proc/sys/kernel/tainted) & 128) == 0 )) || { echo 'STOP: oops'; exit 3; }
+    ps -eo stat,comm | grep -E '^D.*(nv_open_q|nvidia)' && { echo 'STOP: D state'; exit 3; }; return 0
+}
+fw_path() { sudo -n python3 -c "import sys;open('/sys/module/firmware_class/parameters/path','wb').write(sys.argv[1].encode() or b'\0')" "$1"; }
+unload_all() {
+    local m i
+    for m in nvidia_uvm nvidia_drm nvidia_modeset nvidia nvidia_rs_modeset_bridge nvidia_rs; do
+        if grep -q "^$m " /proc/modules; then
+            # a compositor that died leaves its framebuffers on the planes, which pins the module: outputs off first
+            if [ $m = nvidia_drm ] && [ "$(cat /sys/module/$m/refcnt)" != 0 ]; then sudo -n timeout 30 "$MOD/kms-off" "/dev/dri/$(basename /sys/bus/pci/devices/$BDF/drm/card*)" || true; fi
+            # nvidia_rs pins itself while it owns the card: unbind before rmmod
+            if [ $m = nvidia_rs ] && [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ]; then echo "$BDF" | sudo -n timeout 60 tee /sys/bus/pci/drivers/nvidia_rs/unbind > /dev/null || true; fi
+            for i in $(seq 20); do [ "$(cat /sys/module/$m/refcnt 2> /dev/null || echo 0)" = 0 ] && break; sleep 0.5; done
+            sudo -n timeout 20 rmmod $m || { echo "$m is still in use:"; sudo -n fuser -v /dev/nvidia* /dev/dri/* 2>&1 | head -12; return 1; }
+        fi
+        health
+    done
+}
+to_rust() {
+    health; sudo -n mkdir -p /run/modprobe.d
+    printf 'install %s /bin/true\n' nvidia nvidia_uvm nvidia_modeset nvidia_drm | sudo -n tee /run/modprobe.d/nvidia-rs-mask.conf > /dev/null
+    echo /bin/true | sudo -n tee /proc/sys/kernel/modprobe > /dev/null
+    sudo -n udevadm control --stop-exec-queue
+    unload_all || { sudo -n udevadm control --start-exec-queue; return 1; }
+    fw_path "$DRV/firmware"; sudo -n modprobe drm_ttm_helper; sudo -n modprobe video
+    sudo -n insmod "$MOD/nvidia_rs.ko" pci_target=$BDF runtime_engines=1 gsp_abi=580 uvm_sysfs_compat=1 driver_version=$V; local rc=$?
+    sudo -n udevadm control --start-exec-queue; health; [ $rc = 0 ] || return 1
+    [ -c /dev/nvidiactl ] || sudo -n mknod -m 0666 /dev/nvidiactl c 195 255
+    [ -c /dev/nvidia0 ] || sudo -n mknod -m 0666 /dev/nvidia0 c 195 0
+    sudo -n chmod 0666 /dev/nvidiactl /dev/nvidia0
+    sudo -n rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset; sudo -n ln -sf nvidia-rs-uvm /dev/nvidia-uvm
+    sudo -n timeout 30 insmod "$MOD/nvidia_rs_modeset_bridge.ko" || return 1; health
+    sudo -n timeout 60 insmod "$MOD/nvidia-modeset.ko" || return 1; health
+    [ -c /dev/nvidia-modeset ] || sudo -n mknod -m 0666 /dev/nvidia-modeset c 195 254
+    sudo -n chmod 0666 /dev/nvidia-modeset
+    sudo -n timeout 60 insmod "$MOD/nvidia-drm.ko" modeset=1 || return 1; health
+    sudo -n udevadm trigger --subsystem-match=drm --action=add; sudo -n udevadm settle --timeout=10; return 0
+}
+desktop_up() {
+    health
+    if [ "${VODKA_DRIVER:-}" != stock ]; then
+        echo /sbin/modprobe | sudo -n tee /proc/sys/kernel/modprobe > /dev/null
+        sudo -n rm -f /run/modprobe.d/nvidia-rs-mask.conf /dev/nvidia-uvm /dev/nvidia-modeset
+        sudo -n udevadm control --stop-exec-queue; unload_all; fw_path ''
+        sudo -n timeout 20 modprobe nvidia; sudo -n timeout 20 modprobe nvidia_uvm
+        sudo -n udevadm control --start-exec-queue; health
+        timeout 20 nvidia-smi > /dev/null; sudo -n timeout 20 modprobe nvidia_modeset; sudo -n timeout 20 modprobe nvidia_drm
+    fi
+    [ -z "${PERSIST:-}" ] || sudo -n systemctl start nvidia-persistenced
+    local one=/etc/sddm.conf.d/zz-oneshot-autologin.conf
+    if systemctl cat display-manager.service 2> /dev/null | grep -q sddm; then
+        sudo -n mkdir -p /etc/sddm.conf.d
+        printf '[Autologin]\nUser=%s\nSession=%s\nRelogin=false\n' "$(id -un)" "${VODKA_DESKTOP:-plasma.desktop}" | sudo -n tee $one > /dev/null
+        sudo -n systemctl restart display-manager.service
+        for _ in $(seq 60); do pgrep -u "$(id -u)" -x plasmashell > /dev/null && break; sleep 1; done
+        sudo -n rm -f $one
+    else sudo -n systemctl restart display-manager.service; fi
+}
+
+case ${1:-start} in
+start|x)
+    check || exit 1
+    [ "${1:-}" = x ] && export VODKA_PROFILE=series-x
+    systemctl --user is-active --quiet vodka-play.service && { echo "vodka-play: running already (vodka-play stop)"; exit 1; }
+    envs=(); while IFS= read -r kv; do envs+=(-E "$kv"); done < <(env | grep -E '^(LARP_|VODKA_|RMSPILL|MALLOC_PERTURB_=|PROTONPATH=)')
+    # a unit of the user manager: it outlives the desktop it was started from
+    systemd-run --user --quiet --collect --unit=vodka-play "${envs[@]}" "$(readlink -f "$0")" _run &&
+        echo "vodka-play: the desktop goes down now; 'vodka-play stop' ends the game from elsewhere" ;;
+_run)
+    rm -rf "$STATE"; mkdir -p "$STATE"; exec > "$STATE/session.log" 2>&1
+    export -p | grep -E '^declare -x (LARP_|VODKA_|RMSPILL|MALLOC_PERTURB_=|PROTONPATH=)' > "$STATE/play.env"
+    health; PERSIST=; systemctl is-active --quiet nvidia-persistenced && PERSIST=1
+    trap 'rc=$?; trap - EXIT; echo "back to the desktop (status $rc)"; desktop_up || echo "the desktop did not come back: reboot"; exit $rc' EXIT
+    [ "${VODKA_GUARD:-1}" = 0 ] || sudo -n setsid "$ROOT/bin/freeze-guard" $$ > /dev/null 2>&1 < /dev/null &
+    [ -z "$PERSIST" ] || sudo -n systemctl stop nvidia-persistenced
+    sudo -n systemctl stop display-manager.service
+    m=$(date +%s.%N)
+    if [ "${VODKA_DRIVER:-}" != stock ]; then to_rust || { echo "the driver did not load"; exit 1; }; fi
+    sleep 3
+    sudo -n journalctl -k --since "@$m" --no-pager | grep -E "$BAD" | head -4 | grep . && { echo "kernel errors after load"; exit 1; }
+    ( while sleep 2; do sudo -n journalctl -k --since "@$m" --no-pager 2> /dev/null | grep -qE "$BAD" && { echo "kernel error seen: stopping"; sudo -n systemctl stop vodka-session.service; break; }; done ) & wd=$!
+    # a copy of KWin without its file capability: it starts in this session as a plain program
+    cp "$(readlink -f "$(command -v kwin_wayland)")" "$STATE/kwin_wayland"
+    u=$(id -u); sudo -n systemctl reset-failed vodka-session.service 2> /dev/null; sudo -n chvt 8
+    sudo -n systemd-run --quiet --wait --collect --unit=vodka-session --uid=$u --gid="$(id -g)" \
+        -p PAMName=login -p TTYPath=/dev/tty8 -p StandardInput=tty -p TTYVTDisallocate=yes -p UtmpIdentifier=tty8 -p UtmpMode=user \
+        -E XDG_RUNTIME_DIR=/run/user/$u -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$u/bus -E XDG_SESSION_TYPE=wayland \
+        -E XDG_CURRENT_DESKTOP=KDE -E HOME="$HOME" -E XDG_SEAT=seat0 -E XDG_VTNR=8 -E XDG_CONFIG_DIRS="$ROOT/bench/kwin:/etc/xdg" \
+        "$ROOT/bin/play-session" "$STATE" || echo "session exit $?"
+    kill $wd 2> /dev/null; sudo -n journalctl -k --since "@$m" --no-pager -o short-monotonic > "$STATE/dmesg.log" 2> /dev/null
+    echo "the game ended: exit $(cat "$STATE/done" 2> /dev/null || echo unknown)" ;;
+check) check ;;
+stop)
+    systemctl --user is-active --quiet vodka-play.service || { echo "vodka-play: not running"; exit 0; }
+    : > "$STATE/stop"
+    for _ in $(seq 240); do systemctl --user is-active --quiet vodka-play.service || { echo "vodka-play: ended, the desktop is back"; exit 0; }; sleep 1; done
+    echo "vodka-play: still ending (see $STATE/session.log)"; exit 1 ;;
+status) if systemctl --user is-active --quiet vodka-play.service; then echo "running; game log: $STATE/play.log"; else echo "not running"; fi ;;
+*) sed -n 2,14p "$0"; exit 1 ;;
+esac

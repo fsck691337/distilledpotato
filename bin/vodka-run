@@ -1,0 +1,94 @@
+#!/bin/sh
+# VODKA (built by vodka-update; what it is built from is in ~/Games/Vodka/SOURCE.txt) under Proton Experimental.
+#   vodka-run [--dry-run|--config|--print-env] [-- vodka run options]     e.g. vodka-run -- --console series-x
+# Upscaler and frame generation come from the game's settings (F10) or LARP_* variables, as upstream documents.
+# VODKA_DIR picks another build folder. Opt-in from the series: LARP_PIPELINE_SKIP_NEW_MS=<ms> skips a draw instead of
+# freezing on a new pipeline (the object is missing until it is compiled).
+# Without LARP_* from the caller the play settings below apply, each only where nothing was set; VODKA_PLAY=0 leaves
+# them all out (vodka-bench does).
+GAMES="$(readlink -f "$HOME/Games")"
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+VODKA="${VODKA_DIR:-$GAMES/Vodka}"
+RUNTIMES="$GAMES/vodka-runtimes"
+[ -f "$VODKA/vodka.exe" ] || { echo "vodka-run: no build in $VODKA" >&2; exit 1; }
+export LARP_GAME_EXE="${LARP_GAME_EXE:-$GAMES/rom}"
+[ -e "$LARP_GAME_EXE" ] || [ "${1:-}" = --config ] || { echo "vodka-run: provide your legal ROM at $LARP_GAME_EXE" >&2; exit 1; }
+export PROTONPATH="${PROTONPATH:-$HOME/.local/share/Steam/steamapps/common/Proton - Experimental}"
+export PROTON_ENABLE_NVAPI=1
+# Proton's default verb starts the game through steam.exe, which drops vodka's console output (its log).
+export PROTON_VERB="${PROTON_VERB:-runinprefix}"
+if [ "$PROTON_VERB" = runinprefix ]; then
+    # runinprefix skips Proton's prefix setup: its per-launch overrides that pick vkd3d-proton, DXVK and dxvk-nvapi
+    # over Wine's own d3d12/dxgi are set here, and its copies in the prefix are refreshed once per Proton build.
+    PFX="${WINEPREFIX:-${XDG_DATA_HOME:-$HOME/.local/share}/vodka/proton}"
+    if ! cmp -s "$PROTONPATH/version" "$PFX/vodka-proton-version"; then
+        PROTON_VERB=getcompatpath WINEPREFIX="$PFX" GAMEID="${GAMEID:-umu-default}" umu-run 'C:\' >/dev/null 2>&1 &&
+            cp "$PROTONPATH/version" "$PFX/vodka-proton-version"
+    fi
+    export WINEDLLOVERRIDES="d3d11,d3d10core,d3d9,dxgi,d3d12,d3d12core=n;nvapi64,nvofapi64,nvapi=n;nvcuda=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+fi
+# The runtimes stay outside the build folder, so a swap keeps them (vodka-update runtimes).
+[ -n "${LARP_DLSS_PATH:-}" ] || [ ! -d "$RUNTIMES/dlss" ] || export LARP_DLSS_PATH="$RUNTIMES/dlss"
+[ -n "${LARP_STREAMLINE_DIR:-}" ] || [ ! -d "$RUNTIMES/streamline" ] || export LARP_STREAMLINE_DIR="$RUNTIMES/streamline"
+[ -n "${LARP_FSR_PATH:-}" ] || [ ! -d "$RUNTIMES/fsr" ] || export LARP_FSR_PATH="$RUNTIMES/fsr"
+[ -n "${LARP_SDL_PATH:-}" ] || [ ! -d "$RUNTIMES/sdl3" ] || export LARP_SDL_PATH="$RUNTIMES/sdl3"
+# MFG-Unlocker is a closed binary: never loaded here.
+unset LARP_MFG_UNLOCKER
+# NVIDIA's shader cache in a folder of its own, never trimmed: the shared one is capped and loses the game's pipelines.
+export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$HOME/.cache/vodka-nvidia}"
+export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
+mkdir -p "$__GL_SHADER_DISK_CACHE_PATH"
+# A title that dies with the cache open leaves it missing what it held (thousands of pipelines rebuilt on the next start):
+# a reflink snapshot after each clean exit is put back after an unclean one.
+NVC="${__GL_SHADER_DISK_CACHE_PATH%/}" SNAP="${__GL_SHADER_DISK_CACHE_PATH%/}.snap" MARK="${__GL_SHADER_DISK_CACHE_PATH%/}.running"
+if [ -e "$MARK" ] && [ -d "$SNAP" ]; then
+    echo "vodka-run: the last run did not end cleanly; NVIDIA's shader cache comes back from $SNAP" >&2
+    rm -rf "$NVC" && cp -a --reflink=always "$SNAP" "$NVC"
+fi
+# The cache's index holds 32-bit offsets: past 4 GiB nothing new is found again, so an oversized cache is set aside.
+if [ -n "$(find "$NVC" -type f -size +3G 2>/dev/null | head -1)" ]; then
+    OLD="$NVC.oversized-$(date +%Y%m%d-%H%M%S)"
+    echo "vodka-run: NVIDIA's shader cache passed 3 GiB; it starts over, the old one is $OLD (safe to delete)" >&2
+    mv "$NVC" "$OLD" && { [ ! -d "$SNAP" ] || mv "$SNAP" "$OLD.snap"; } && mkdir -p "$NVC"
+fi
+touch "$MARK"
+# v0.7.2's run.sh sends the log to a file under Proton unless this is set (empty: the console, which the bench reads).
+export LARP_LOG_FILE="${LARP_LOG_FILE-}"
+# Wine uses ntsync only while /dev/ntsync exists (else fsync); a tool renamed it once.
+[ -c /dev/ntsync ] || echo "vodka-run: /dev/ntsync is missing, Wine falls back to fsync (sudo modprobe -r ntsync && sudo modprobe ntsync)" >&2
+if [ "${VODKA_PLAY:-1}" != 0 ]; then
+    play() { eval "[ -n \"\${$1+x}\" ] || export $1=\"\$2\""; }
+    # VODKA_PROFILE=series-x: the Series X console at a locked 30 and no frame generation (it crashes there); up to 6 GiB
+    # of the texture blocks in system memory. The default is series-s.
+    skip=300 live=1G
+    case ${VODKA_PROFILE:=series-s} in
+    series-s) play LARP_FRAME_GENERATION 2x; play LARP_FRAME_GENERATOR fsr ;;
+    series-x) skip=180 live=6G; play LARP_CARD_HEAP_MB 32 ;;
+    *) echo "vodka-run: VODKA_PROFILE is series-s or series-x, not $VODKA_PROFILE" >&2; rm -f "$MARK"; exit 1 ;;
+    esac
+    # 4K from 900p with ray tracing, 30 real frames (doubled to 60 on series-s), on a 10 GB card.
+    play LARP_RESOLUTION 3840x2160; play LARP_UPSCALER dlss; play LARP_UPSCALER_SCALE 0.42; play LARP_DLSS_PRESET E
+    play LARP_FRAME_RATE 30; play LARP_NO_TEARING 1
+    play LARP_RT hardware; play LARP_TEXTURE_DETAIL '2 levels down'; play LARP_REFLEX off; play LARP_ASYNC_COMPUTE 0
+    play LARP_LAZY_PIPELINES 1; play LARP_PRELOAD_USED_FIRST 1; play LARP_LOG_PIPELINE_USE 1
+    play LARP_ALIAS_TILED wine; play LARP_ALIAS_OWN none; play LARP_HEAP_DIRECT 0; play LARP_WINE_NO_SPARSE 0
+    # The default is a loader per CPU thread (16): bursts then filled the CPU in the long frames.
+    play LARP_DSTORAGE_WORKERS 6
+    # 5 trips a title assert at startup
+    play LARP_TEXHEAP_KEEP 30
+    # Without it most starts hold the title for minutes on slow pipeline loads.
+    play MALLOC_PERTURB_ 165
+    # rmspill keeps NVIDIA's last shader-code block and up to $live of the texture blocks made after the first $skip in
+    # system memory: earlier ones are the ones on screen all the time, and those in system memory cost 22% of the frames.
+    if [ -z "${RMSPILL+x}" ] && [ -f "$ROOT/tools/rmspill/rmspill.so" ]; then
+        export RMSPILL='flags=0x0001c10d,attr=0x09000000,attr2=0x4,min=256M,persist;flags=0x0000c10d,attr=0x09002000,attr2=0x4,min=16M,max=16M,skip='$skip',live='$live
+        export RMSPILL_PAGE="${RMSPILL_PAGE:-4k}" LD_PRELOAD="$ROOT/tools/rmspill/rmspill.so${LD_PRELOAD:+:$LD_PRELOAD}"
+    fi
+    [ $# -gt 0 ] || set -- -- --console "$VODKA_PROFILE"
+fi
+# No gamemoderun: its preload cannot reach libgamemode.so inside the Steam runtime container, so it never engages.
+bash "$VODKA/linux/run.sh" "$@"; rc=$?
+if [ $rc = 0 ]; then
+    rm -rf "$SNAP.new" && cp -a --reflink=always "$NVC" "$SNAP.new" && rm -rf "$SNAP" && mv "$SNAP.new" "$SNAP" && rm -f "$MARK"
+fi
+exit $rc

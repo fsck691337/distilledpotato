@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 11/28] larp-gpu: LARP_LOG_PIPELINE_USE logs how many host
+ pipelines are bound over time
+
+---
+ crates/larp-gpu/src/draw.rs            |  1 +
+ crates/larp-gpu/src/host.rs            |  1 +
+ crates/larp-gpu/src/pipeline.rs        |  1 +
+ crates/larp-gpu/src/pipeline/blobs.rs  | 10 +++
+ crates/larp-gpu/src/pipeline/census.rs | 91 ++++++++++++++++++++++++++
+ 5 files changed, 104 insertions(+)
+ create mode 100644 crates/larp-gpu/src/pipeline/census.rs
+
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index aef12d8..101d5ad 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -5347,6 +5347,7 @@ impl State {
+             self.host_pipeline = p.pso.as_raw() as usize;
+             if self.noted_pipelines.insert(self.host_pipeline) {
+                 list.used_pipeline(&p.name);
++                crate::pipeline::census::bound(self.host_pipeline, compute);
+             }
+             // The title may release the pipeline before it submits the list.
+             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8bbdb51..005b458 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -15872,6 +15872,7 @@ impl Meter {
+         crate::nullviews::line(frames);
+         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+         crate::hostmem::second();
++        crate::pipeline::census::second();
+         crate::heaps::second();
+         crate::heapfeed::line(frames);
+         crate::shadow::object_direct_line(frames);
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 2349fb2..588964f 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -1300,6 +1300,7 @@ static FUNCTIONS: Table<24> = {
+ };
+ 
+ mod blobs;
++pub(crate) mod census;
+ mod created;
+ pub(crate) mod host;
+ pub(crate) mod samplers;
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index 6c80f80..fdf3ca1 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -605,6 +605,16 @@ impl Timed {
+ /// The kinds of pipeline [`pipeline`] is given.
+ const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
+ 
++/// Creations from a cached blob by kind ([`KINDS`]): count, mean and
++/// longest time in microseconds (`super::census`).
++pub(super) fn load_times() -> [(u64, u64, u64); 3] {
++    std::array::from_fn(|k| {
++        let t = &COUNTS.with_blob[k].0;
++        let n = t[0].load(Relaxed);
++        (n, t[1].load(Relaxed) / n.max(1), t[2].load(Relaxed))
++    })
++}
++
+ struct Counts {
+     /// Pipelines whose entry was not on disk, was damaged, or was refused
+     /// by the host (and created without it).
+diff --git a/crates/larp-gpu/src/pipeline/census.rs b/crates/larp-gpu/src/pipeline/census.rs
+new file mode 100644
+index 0000000..99a05a3
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/census.rs
+@@ -0,0 +1,91 @@
++//! `LARP_LOG_PIPELINE_USE=1`: how many host pipelines the title binds over
++//! time, and how many come back after a time unused. A measure for a rule
++//! that would let unused pipelines go; it changes nothing.
++
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++/// Times unused (seconds) the counts are kept for.
++const AGES: [u32; 5] = [10, 30, 60, 120, 300];
++const SHARDS: usize = 64;
++/// Seconds between two lines.
++const EVERY: u64 = 30;
++
++/// By host pipeline object: the second it was last bound in (from 1), and
++/// whether it is a compute pipeline.
++static USED: [Mutex<Option<HashMap<usize, (u32, bool)>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
++/// Binds of a pipeline last bound more than `AGES[i]` seconds before, by
++/// kind (graphics, compute), since the last line.
++static BACK: [[AtomicU64; AGES.len()]; 2] = [const { [const { AtomicU64::new(0) }; AGES.len()] }; 2];
++static LINE: AtomicU64 = AtomicU64::new(0);
++
++fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_LOG_PIPELINE_USE").is_ok_and(|v| v.trim() == "1"))
++}
++
++fn now() -> u32 {
++    static START: OnceLock<Instant> = OnceLock::new();
++    START.get_or_init(Instant::now).elapsed().as_secs() as u32 + 1
++}
++
++/// The host pipeline `pso` is bound on a list (once a list at most).
++pub(crate) fn bound(pso: usize, compute: bool) {
++    if !on() {
++        return;
++    }
++    let now = now();
++    let last = {
++        let mut shard = USED[(pso >> 6) % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
++        shard.get_or_insert_with(HashMap::new).insert(pso, (now, compute)).map(|(last, _)| last)
++    };
++    if let Some(last) = last {
++        let unused = now.saturating_sub(last);
++        for (i, &age) in AGES.iter().enumerate() {
++            if unused > age {
++                BACK[usize::from(compute)][i].fetch_add(1, Relaxed);
++            }
++        }
++    }
++}
++
++/// Once a second: the census line, every [`EVERY`] seconds.
++pub(crate) fn second() {
++    if !on() {
++        return;
++    }
++    let now = now();
++    let last = LINE.load(Relaxed);
++    if u64::from(now) < last + EVERY || LINE.compare_exchange(last, u64::from(now), Relaxed, Relaxed).is_err() {
++        return;
++    }
++    // Bound within each age, and ever, by kind.
++    let mut within = [[0u64; AGES.len() + 1]; 2];
++    for shard in &USED {
++        let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
++        for &(last, compute) in shard.iter().flat_map(|m| m.values()) {
++            let k = usize::from(compute);
++            within[k][AGES.len()] += 1;
++            for (i, &age) in AGES.iter().enumerate() {
++                if now.saturating_sub(last) <= age {
++                    within[k][i] += 1;
++                }
++            }
++        }
++    }
++    let back = |k: usize| -> Vec<u64> { BACK[k].iter().map(|n| n.swap(0, Relaxed)).collect() };
++    let loads = super::blobs::load_times();
++    tracing::info!(
++        ages_s = ?AGES,
++        graphics_bound_within = ?&within[0][..AGES.len()],
++        graphics_bound_ever = within[0][AGES.len()],
++        graphics_back_after = ?back(0),
++        compute_bound_within = ?&within[1][..AGES.len()],
++        compute_bound_ever = within[1][AGES.len()],
++        compute_back_after = ?back(1),
++        loads_compute_graphics_mesh_n_avg_us_max_us = ?loads,
++        "pipeline use: bound within each age, and binds of a pipeline unused for longer than each age since the last line"
++    );
++}

@@ -1,0 +1,23 @@
+#!/bin/bash
+# play-session STATE: what vodka-play runs on tty8: KWin alone, and inside it ("in") the game. STATE/stop closes the game the way
+# its window would, so it saves.
+STATE=${1:?}; ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+if [ "${2:-}" != in ]; then
+    for _ in $(seq 50); do [ "$(loginctl show-session "$XDG_SESSION_ID" -p Active --value)" = yes ] && break; sleep 0.2; done
+    exec "$STATE/kwin_wayland" --drm --xwayland --no-lockscreen --exit-with-session "$ROOT/bin/play-session $STATE in" > "$STATE/kwin.log" 2>&1
+fi
+for _ in $(seq 50); do [ -n "${DISPLAY:-}" ] && break; sleep 0.2; done
+. "$STATE/play.env"; export XAUTHORITY="${XAUTHORITY:-/dev/null}"; cd "$ROOT" || exit 1
+# the session hands its children an ambient capability the Steam runtime's bwrap refuses
+setsid setpriv --inh-caps=-all --ambient-caps=-all -- bin/vodka-run > "$STATE/play.log" 2>&1 < /dev/null & run=$!
+while kill -0 $run 2> /dev/null; do
+    if [ -e "$STATE/stop" ]; then
+        pid=$(pgrep -f '^[A-Z]:\\.*\\vodka\.exe ' | head -1)
+        [ -z "$pid" ] || for w in $(xdotool search --pid "$pid" 2> /dev/null); do xdotool windowquit "$w" 2> /dev/null; done
+        for _ in $(seq 90); do kill -0 $run 2> /dev/null || break; sleep 1; done
+        kill -0 $run 2> /dev/null && WINEPREFIX="$HOME/.local/share/vodka/proton/pfx" "${PROTONPATH:-$HOME/.local/share/Steam/steamapps/common/Proton - Experimental}/files/bin/wineserver" -k
+        break
+    fi
+    sleep 1
+done
+wait $run; echo $? > "$STATE/done"

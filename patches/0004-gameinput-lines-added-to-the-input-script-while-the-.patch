@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 00:00:00 +0000
+Subject: [PATCH 04/28] gameinput: lines added to the input script while the
+ title runs are played
+
+---
+ .../larp-hle/src/modules/gameinput/script.rs  | 35 +++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/crates/larp-hle/src/modules/gameinput/script.rs b/crates/larp-hle/src/modules/gameinput/script.rs
+index 1f70ec7..9e86d5e 100644
+--- a/crates/larp-hle/src/modules/gameinput/script.rs
++++ b/crates/larp-hle/src/modules/gameinput/script.rs
+@@ -21,6 +21,9 @@
+ //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
+ //! once, at the first poll at or after its moment; steps due at the same
+ //! poll happen in file order. A bad line refuses the whole script.
++//!
++//! Lines added to the file while the title runs are read a quarter second
++//! later (`0s` makes a step happen at once); a bad added line is skipped.
+ 
+ use std::fmt;
+ use std::time::{Duration, Instant};
+@@ -171,6 +174,10 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
+ struct Scripted {
+     host: Box<dyn Source>,
+     started: Instant,
++    path: std::path::PathBuf,
++    /// Bytes of the file read so far, up to its last whole line.
++    read: usize,
++    next_look: Instant,
+     /// Steps still to happen, in file order.
+     pending: Vec<Step>,
+     buttons: u32,
+@@ -185,6 +192,10 @@ impl Scripted {
+     /// poll is seen down by at least one reading.
+     fn advance(&mut self) {
+         let now = Instant::now();
++        if now >= self.next_look {
++            self.next_look = now + Duration::from_millis(250);
++            self.read_added();
++        }
+         let buttons = &mut self.buttons;
+         self.releases.retain(|&(at, bit)| {
+             let due = at <= now;
+@@ -224,6 +235,27 @@ impl Scripted {
+         }
+     }
+ 
++    /// Takes up the whole lines added to the file since the last look.
++    fn read_added(&mut self) {
++        let Ok(bytes) = std::fs::read(&self.path) else {
++            return;
++        };
++        let Some(end) = bytes
++            .get(self.read..)
++            .and_then(|b| b.iter().rposition(|&c| c == b'\n'))
++        else {
++            return;
++        };
++        let added = String::from_utf8_lossy(&bytes[self.read..self.read + end + 1]).into_owned();
++        self.read += end + 1;
++        for line in added.lines() {
++            match parse(line) {
++                Ok(steps) => self.pending.extend(steps),
++                Err((_, e)) => tracing::warn!("input script: added line skipped: {e}"),
++            }
++        }
++    }
++
+     /// The host pad with the script's state on top.
+     fn over(&self, pad: PadState) -> PadState {
+         let [(left_x, left_y), (right_x, right_y)] = [
+@@ -329,6 +361,9 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
+             Box::new(Scripted {
+                 host,
+                 started,
++                read: text.rfind('\n').map_or(0, |i| i + 1),
++                path,
++                next_look: Instant::now(),
+                 pending: steps,
+                 buttons: 0,
+                 releases: Vec::new(),

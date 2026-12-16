@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH 22/28] gpu: keep the occlusion query heaps of dropped host
+ lists for the next list
+
+---
+ crates/larp-gpu/src/query.rs | 29 +++++++++++++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/crates/larp-gpu/src/query.rs b/crates/larp-gpu/src/query.rs
+index 456f70d..be48d12 100644
+--- a/crates/larp-gpu/src/query.rs
++++ b/crates/larp-gpu/src/query.rs
+@@ -212,7 +212,7 @@ impl OnList {
+ #[derive(Default)]
+ struct Queries {
+     /// Host query heaps and their mapped read-back buffers, kept over
+-    /// resets.
++    /// resets, and for another list once this one goes ([`SPARE`]).
+     chunks: Vec<Chunk>,
+     /// Slots taken since the reset, from the first chunk's first on.
+     used: u32,
+@@ -234,6 +234,30 @@ struct Chunk {
+ // read once the list has run.
+ unsafe impl Send for Chunk {}
+ 
++/// Chunks of host lists that are gone, for the next list that needs one. The
++/// title's list with the queries is a new host list every frame: a chunk of its
++/// own was a query heap (64 KiB of card memory, its address space and a mapping)
++/// and a read-back buffer made and freed each frame.
++static SPARE: std::sync::Mutex<Vec<Chunk>> = std::sync::Mutex::new(Vec::new());
++
++/// Chunks kept in [`SPARE`] at most; the rest are released.
++const SPARES: usize = 32;
++
++/// A list goes only once its last submission has run and its counts were
++/// read (the chunks' release relied on that as well), so they are free here.
++impl Drop for Queries {
++    fn drop(&mut self) {
++        if self.chunks.is_empty() {
++            return;
++        }
++        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
++        let room = SPARES.saturating_sub(spare.len()).min(self.chunks.len());
++        spare.extend(self.chunks.drain(..room));
++        // What is left is released after the lock.
++        drop(spare);
++    }
++}
++
+ /// A title query open on a host list.
+ pub(crate) struct Open {
+     answers: Arc<Answers>,
+@@ -302,7 +326,8 @@ impl Queries {
+         }
+         let slot = self.used;
+         if (slot / CHUNK) as usize >= self.chunks.len() {
+-            match chunk() {
++            let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
++            match spare.or_else(chunk) {
+                 Some(c) => self.chunks.push(c),
+                 None => {
+                     for q in &mut self.open {

@@ -1,0 +1,391 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theolindqvistcode <366216606+theolindqvistcode@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 21:57:13 +0000
+Subject: [PATCH 16/28] larp-gpu: smaller whole buffers where reserved ones are
+ off
+
+Where the host makes ray tracing's and streamed geometry's buffers whole
+(LARP_WINE_NO_SPARSE, on by default on NVIDIA under Wine), all their memory
+is the card's from the start, so the sizes picked for reserved buffers
+cost card memory that nothing uses:
+
+- the positions' pool defaults to 384 MB instead of 512 MB
+  (LARP_RT_POSITIONS_MB still wins);
+- streamed geometry's large buffers are LARP_PIECES_WHOLE_MB (8 to 256,
+  default 64 MB) at the start of their 256 MB address slot, and one that
+  stands empty for 5 s goes (but for the lowest);
+- a 'whole buffers:' line every 5 s reports both, only where buffers are
+  whole.
+
+Reserved buffers, and so native Windows, are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/larp-gpu/src/host.rs   |  43 +++++++++++
+ crates/larp-gpu/src/pieces.rs | 134 ++++++++++++++++++++++++++++------
+ crates/larp-gpu/src/rt.rs     |  26 ++++++-
+ crates/larp-gpu/src/sparse.rs |   6 ++
+ 4 files changed, 182 insertions(+), 27 deletions(-)
+
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 005b458..eebae67 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -15150,6 +15150,48 @@ unsafe extern "system" {
+     ) -> i32;
+ }
+ 
++/// The line of what the buffers made whole in place of reserved ones hold (`crate::sparse`,
++/// `LARP_WINE_NO_SPARSE`): the positions' pool, the title's structure memory and streamed
++/// geometry's large buffers. Nothing where they are reserved ones.
++fn whole_use_line() {
++    if crate::sparse::reserves(crate::sparse::Class::Positions)
++        && crate::sparse::reserves(crate::sparse::Class::Geometry)
++    {
++        return;
++    }
++    let mb = |b: u64| b >> 20;
++    let rt = crate::rt::whole_use();
++    let pieces = crate::pieces::whole_use();
++    if rt.is_none() && pieces.is_none() {
++        return;
++    }
++    let rt = rt.map_or_else(
++        || "no host ray tracing".to_owned(),
++        |[size, used, most, top, blocks]| {
++            format!(
++                "positions' pool {} MB, {} MB in use, most {} MB, highest end {} MB; structure memory {} MB",
++                mb(size),
++                mb(used),
++                mb(most),
++                mb(top),
++                mb(blocks)
++            )
++        },
++    );
++    let pieces = pieces.map_or_else(
++        || "no pieces".to_owned(),
++        |[large, bytes, in_large, own, made, ended]| {
++            format!(
++                "{large} large buffers {} MB holding {} MB of pieces ({made} made, {ended} gone empty), own buffers {} MB",
++                mb(bytes),
++                mb(in_large),
++                mb(own)
++            )
++        },
++    );
++    tracing::info!("whole buffers: {rt}; streamed geometry: {pieces}");
++}
++
+ /// Whether we run under Wine (ntdll exports `wine_get_version`).
+ pub(crate) fn on_wine() -> bool {
+     static WINE: OnceLock<bool> = OnceLock::new();
+@@ -15940,6 +15982,7 @@ impl Meter {
+             self.intervals_line();
+             crate::submitahead::line(frames);
+             crate::reflex::line();
++            whole_use_line();
+             #[cfg(feature = "diagnostics")]
+             crate::descriptor::makings_line();
+             #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/pieces.rs b/crates/larp-gpu/src/pieces.rs
+index ef08b56..334c463 100644
+--- a/crates/larp-gpu/src/pieces.rs
++++ b/crates/larp-gpu/src/pieces.rs
+@@ -124,10 +124,44 @@ pub(crate) const LARGE: u64 = 256 << 20;
+ const TAIL: u64 = 1 << 20;
+ /// A piece's alignment and unit.
+ const UNIT: u64 = 256;
+-/// The units of a large buffer pieces may take.
+-const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
+-/// A piece over this many bytes gets a buffer of its own.
+-const OWN: u64 = LARGE / 2;
++/// A piece over half a large buffer gets a buffer of its own.
++fn own() -> u64 {
++    large_bytes() / 2
++}
++
++/// A large buffer's bytes: [`LARGE`] where it is a reserved one (its memory follows its
++/// pieces); where the host makes them whole (`crate::sparse`, `LARP_WINE_NO_SPARSE`),
++/// `LARP_PIECES_WHOLE_MB` (MiB, 8 to 256, default [`WHOLE_MB`]) at the start of its slot, so the
++/// card holds less that no piece takes. Asked once the host is up.
++fn large_bytes() -> u64 {
++    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    if crate::host::host().is_none() {
++        return LARGE;
++    }
++    *BYTES.get_or_init(|| {
++        if crate::sparse::reserves(crate::sparse::Class::Geometry) {
++            return LARGE;
++        }
++        let mb = std::env::var("LARP_PIECES_WHOLE_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .filter(|mb| (8..=LARGE >> 20).contains(mb))
++            .unwrap_or(WHOLE_MB);
++        tracing::info!(mb, "pieces: large buffers are made whole, {mb} MB each (LARP_PIECES_WHOLE_MB)");
++        mb << 20
++    })
++}
++
++/// How long a large buffer made whole stands with no piece before it goes, in microseconds.
++const EMPTY_US: u64 = 5_000_000;
++
++/// [`large_bytes`] for whole buffers by default.
++const WHOLE_MB: u64 = 64;
++
++/// The units pieces may take of a large buffer of `size` bytes.
++fn units_of(size: u64) -> u32 {
++    ((size - TAIL) / UNIT) as u32
++}
+ /// The bytes of a large buffer that get their memory together: large enough
+ /// that the pieces made and released each frame map and unmap few of them
+ /// (a mapping is an operation on the graphics queue, which the copy queue
+@@ -250,6 +284,10 @@ struct Buffer {
+     slots: u32,
+     /// A large buffer's free units: first unit → units, apart.
+     free: Option<BTreeMap<u32, u32>>,
++    /// Its bytes.
++    size: u64,
++    /// A large buffer with no piece: since when ([`crate::host::now_us`]).
++    empty_at: Option<u64>,
+     /// A large buffer that is a reserved one: its memory follows its
+     /// pieces' spans.
+     sparse: Option<Arc<crate::sparse::Sparse>>,
+@@ -290,6 +328,8 @@ struct State {
+     upload: Option<Upload>,
+     next_id: u64,
+     large_made: u64,
++    /// Large buffers made whole that went for standing empty.
++    large_ended: u64,
+     own_made: u64,
+ }
+ // SAFETY: D3D12 objects are free-threaded; the upload mapping is written
+@@ -342,30 +382,57 @@ impl State {
+             add(SETTLED, 1);
+             match rest {
+                 Rest::Units(slot, first, n, span) => {
+-                    if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
++                    if let Some(b) = self.buffers.get_mut(&slot)
++                        && let Some(free) = b.free.as_mut()
++                    {
+                         give(free, first, n);
++                        if free.get(&0) == Some(&units_of(b.size)) {
++                            b.empty_at = Some(crate::host::now_us());
++                        }
+                     }
+                     drop(span);
+                 }
+                 Rest::Own(slot) => {
+-                    if let Some(b) = self.buffers.remove(&slot) {
+-                        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+-                        for s in slot..slot + b.slots {
+-                            self.taken[s as usize] = false;
+-                            if let Some(e) = shadows.get_mut(s as usize) {
+-                                *e = None;
+-                            }
+-                        }
+-                        // Views staged there answer no more.
+-                        let start = slot_address(slot);
+-                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+-                        // Lists not yet run that still hold the host copy
+-                        // keep the buffer.
+-                        drop(b);
+-                    }
++                    // Lists not yet run that still hold the host copy keep the buffer.
++                    drop(self.end_buffer(slot));
+                 }
+             }
+         }
++        // A large buffer made whole that has had no piece for [`EMPTY_US`] goes (its memory is
++        // all the card's while it stands), but for the lowest, which first fit fills first: its
++        // pieces' spaces have all settled, so no list started before holds them. A reserved one
++        // holds memory where it has pieces only, and stands.
++        let now = crate::host::now_us();
++        let lowest = self.buffers.iter().find(|(_, b)| b.free.is_some()).map(|(&slot, _)| slot);
++        let gone: Vec<u32> = self
++            .buffers
++            .iter()
++            .filter(|&(&slot, b)| {
++                Some(slot) != lowest && b.sparse.is_none() && b.empty_at.is_some_and(|at| at + EMPTY_US <= now)
++            })
++            .map(|(&slot, _)| slot)
++            .collect();
++        for slot in gone {
++            if self.end_buffer(slot).is_some() {
++                self.large_ended += 1;
++            }
++        }
++    }
++
++    /// The buffer at `slot` ends: its slots are free and views staged there answer no more.
++    /// Lists not yet run that still hold its host copy keep it alive.
++    fn end_buffer(&mut self, slot: u32) -> Option<Buffer> {
++        let b = self.buffers.remove(&slot)?;
++        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
++        for s in slot..slot + b.slots {
++            self.taken[s as usize] = false;
++            if let Some(e) = shadows.get_mut(s as usize) {
++                *e = None;
++            }
++        }
++        let start = slot_address(slot);
++        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
++        Some(b)
+     }
+ 
+     /// The first run of `n` free slots.
+@@ -435,8 +502,8 @@ impl State {
+             }
+             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+         }
+-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
++        let free = large.then(|| BTreeMap::from([(0, units_of(size))]));
++        self.buffers.insert(slot, Buffer { resource, slots, free, size, sparse, empty_at: None });
+         if large {
+             self.large_made += 1;
+             add(LARGE_MADE, 1);
+@@ -451,7 +518,7 @@ impl State {
+     /// it holds of a reserved buffer. `None` too (counted with no buffer)
+     /// where the card has no memory for a chunk it needs.
+     fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
+-        if len > OWN {
++        if len > own() {
+             let size = (len + TAIL).next_multiple_of(1 << 16);
+             let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
+             return Some((slot, 0, None));
+@@ -461,6 +528,7 @@ impl State {
+         for (&slot, b) in &mut self.buffers {
+             let Some(free) = b.free.as_mut() else { continue };
+             if let Some(first) = take_units(free, n) {
++                b.empty_at = None;
+                 found = Some((slot, first));
+                 break;
+             }
+@@ -468,7 +536,7 @@ impl State {
+         let (slot, first) = match found {
+             Some(found) => found,
+             None => {
+-                let slot = self.new_buffer(1, LARGE, true)?;
++                let slot = self.new_buffer(1, large_bytes(), true)?;
+                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
+                 (slot, take_units(free, n)?)
+             }
+@@ -1342,6 +1410,24 @@ fn made_bind(bind: u16, kind: Kind, vtable: usize) {
+     }
+ }
+ 
++/// For the memory line of buffers made whole (`crate::host`): large buffers alive, their bytes,
++/// the bytes of the pieces in them, own buffers' bytes, and large buffers made and gone since
++/// the start.
++pub(crate) fn whole_use() -> Option<[u64; 6]> {
++    let g = state();
++    let s = g.as_ref()?;
++    let large = s.buffers.values().filter(|b| b.free.is_some()).count() as u64;
++    let own: u64 = s.buffers.values().filter(|b| b.free.is_none()).map(|b| b.size).sum();
++    let bytes: u64 = s.buffers.values().filter(|b| b.free.is_some()).map(|b| b.size).sum();
++    let in_large: u64 = s
++        .buffers
++        .values()
++        .filter_map(|b| Some((b.size, b.free.as_ref()?)))
++        .map(|(size, free)| (u64::from(units_of(size)) - free.values().map(|&n| u64::from(n)).sum::<u64>()) * UNIT)
++        .sum();
++    Some([large, bytes, in_large, own, s.large_made, s.large_ended])
++}
++
+ /// The frame lines (diagnostics), with the range open.
+ #[cfg(feature = "diagnostics")]
+ pub(crate) fn report(frames: f64) {
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index c96dfe8..4436c04 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -111,8 +111,9 @@ use crate::host::{HostList, host, transition};
+ use crate::sparse::{Class, Span, Sparse};
+ 
+ /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
+-/// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
+-/// says the pool's most used.
++/// default [`POOL_MB`], or [`WHOLE_POOL_MB`] where the pool is made whole (`crate::sparse`: all
++/// its memory is the card's from the start). The triangles alive are not known before a run
++/// counts them; the report says the pool's most used, and the memory line its highest end.
+ fn pool_bytes() -> u64 {
+     if off() {
+         return 1 << 20;
+@@ -121,10 +122,14 @@ fn pool_bytes() -> u64 {
+         .ok()
+         .and_then(|v| v.trim().parse::<u64>().ok())
+         .filter(|&mb| (1..4096).contains(&mb))
+-        .unwrap_or(POOL_MB);
++        .unwrap_or_else(|| if crate::sparse::reserves(Class::Positions) { POOL_MB } else { WHOLE_POOL_MB });
+     mb << 20
+ }
+ 
++/// [`pool_bytes`] where the pool is made whole: the opening of the title's story mode (RTX 3080,
++/// Proton) had its highest range end at 257 MB, 250 MB most in use.
++const WHOLE_POOL_MB: u64 = 384;
++
+ /// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
+ /// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
+ const POOL_MB: u64 = 512;
+@@ -338,6 +343,17 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
+     Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+ }
+ 
++/// What the buffers made whole in place of reserved ones hold (`crate::sparse`), for the
++/// release builds' memory line: the positions' pool's size, bytes in use now, most in use and
++/// highest end of a range taken; and the title's structure memory blocks, their bytes. `None`
++/// with no host ray tracing.
++pub(crate) fn whole_use() -> Option<[u64; 5]> {
++    made()?;
++    let (size, used, most, top) = ranges().as_ref().map(|p| (p.size, p.used, p.most, p.top))?;
++    let blocks = blocks().by_gpu.values().map(|b| b.width).sum();
++    Some([size, used, most, top, blocks])
++}
++
+ /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
+ /// samples of the committed hits (`larp_shader::emit::sites::SAMPLES_AT`).
+ const COUNT_DWORDS: u32 = larp_shader::emit::sites::SAMPLES_AT + larp_shader::emit::sites::SAMPLES;
+@@ -435,6 +451,8 @@ struct Pool {
+     free: Runs,
+     used: u64,
+     most: u64,
++    /// The highest end of a range taken, from the pool's start: what a whole pool needs.
++    top: u64,
+     copies: u64,
+     copy_bytes: u64,
+     triangles: u64,
+@@ -450,6 +468,7 @@ impl Pool {
+             free: Runs::new(size),
+             used: 0,
+             most: 0,
++            top: 0,
+             copies: 0,
+             copy_bytes: 0,
+             triangles: 0,
+@@ -463,6 +482,7 @@ impl Pool {
+         let at = self.free.take(len)?;
+         self.used += len;
+         self.most = self.most.max(self.used);
++        self.top = self.top.max(at + len);
+         if array {
+             self.arrays += 1;
+             self.array_bytes += len;
+diff --git a/crates/larp-gpu/src/sparse.rs b/crates/larp-gpu/src/sparse.rs
+index 7d4cf96..b0327d5 100644
+--- a/crates/larp-gpu/src/sparse.rs
++++ b/crates/larp-gpu/src/sparse.rs
+@@ -256,6 +256,12 @@ fn tier(device: &ID3D12Device) -> i32 {
+     tier
+ }
+ 
++/// Whether buffers of `class` are reserved ones on this host (its tiled resources tier and the
++/// switches above); `false` before the host is up.
++pub(crate) fn reserves(class: Class) -> bool {
++    crate::host::host().is_some_and(|h| tier(&h.device) >= class.tier())
++}
++
+ /// A buffer of `class` was made whole where a reserved one was asked for (counted).
+ pub(crate) fn whole(class: Class) {
+     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);

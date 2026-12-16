@@ -1,0 +1,656 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH 27/28] gpu: the mip handles' uploads go to a copy queue as
+ they land (LARP_MIPS_COPY_QUEUE)
+
+---
+ crates/larp-gpu/src/host/mipsend.rs | 371 ++++++++++++++++++++++++++--
+ crates/larp-gpu/src/mips.rs         |  77 ++++--
+ crates/larp-gpu/src/texevents.rs    |   2 +-
+ 3 files changed, 418 insertions(+), 32 deletions(-)
+
+diff --git a/crates/larp-gpu/src/host/mipsend.rs b/crates/larp-gpu/src/host/mipsend.rs
+index 3c87371..11d92cd 100644
+--- a/crates/larp-gpu/src/host/mipsend.rs
++++ b/crates/larp-gpu/src/host/mipsend.rs
+@@ -17,6 +17,14 @@
+ //! not.
+ //!
+ //! `LARP_MIPS_RECORD_AHEAD=0`: the drain records everything.
++//!
++//! The uploads into a texture no drain has sent yet need not wait for the
++//! drain at all: nothing reads the texture before it is shown. They go to a
++//! copy queue of their own as they land ([`Early`]), beside the graphics
++//! queue's work; the graphics queue waits for them only at the drain that
++//! has the texture on its list. Such a texture stays in the copy-destination
++//! state, not [`Hosted::ready`], until that drain moves it to its resting
++//! state. `LARP_MIPS_COPY_QUEUE=0`: they go on the drain's list.
+ 
+ use std::sync::atomic::{
+     AtomicBool, AtomicU64,
+@@ -33,6 +41,8 @@ use crate::texevents::Hosted;
+ 
+ /// Fewer queued operations are left to the drain: they cost it little.
+ const LEAST: usize = 24;
++/// But this many bytes of uploads are sent whatever their number.
++const LEAST_BYTES: u64 = 1 << 20;
+ /// The most recorded in one go: a drain that comes meanwhile waits for it.
+ const MOST: usize = 48;
+ 
+@@ -80,18 +90,255 @@ fn on() -> bool {
+     crate::perf_flags::env_bool(&ON, "LARP_MIPS_RECORD_AHEAD", "mip handles' copies recorded ahead of their drain")
+ }
+ 
++fn copy_queue_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    crate::perf_flags::env_bool(&ON, "LARP_MIPS_COPY_QUEUE", "mip handles' uploads on a copy queue as they land")
++}
++
++fn enough(queued: usize, bytes: u64) -> bool {
++    queued >= LEAST || (bytes >= LEAST_BYTES && copy_queue_on())
++}
++
++/// Uploads sent ahead of their drains, on a copy queue of their own. The
++/// queue waits for nothing of ours, so no wait on it can close a circle.
++struct Early {
++    queue: ID3D12CommandQueue,
++    fence: ID3D12Fence,
++    /// The last value signalled behind a send.
++    sent: u64,
++    /// The value the graphics queue was told to wait for last.
++    waited: u64,
++    /// Per send, its value and its operations, whose textures and buffers
++    /// are held until the copies have run.
++    held: Vec<(u64, Vec<Op>)>,
++    lists: Vec<(u64, crate::allocators::Lease, ID3D12GraphicsCommandList)>,
++    /// By texture, the last send into it. (A stale entry of a texture gone
++    /// costs a wait for an older value, no more.)
++    values: FastMap<usize, u64>,
++}
++
++// SAFETY: D3D12 objects are free-threaded; the lists are recorded under EARLY.
++unsafe impl Send for Early {}
++
++static EARLY: Mutex<Option<Early>> = Mutex::new(None);
++
++fn early() -> std::sync::MutexGuard<'static, Option<Early>> {
++    EARLY.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++fn key(hosted: &Arc<Hosted>) -> usize {
++    Arc::as_ptr(hosted) as usize
++}
++
++/// Splits `ops` into the uploads that may go ahead on the copy queue and the
++/// rest, both in order. An upload may if no drain has sent its texture
++/// (`ready`) and nothing that stays for the graphics queue names it, before
++/// the upload in `ops` or already (`used`).
++fn split<T>(
++    ops: Vec<T>,
++    upload_into: impl Fn(&T) -> Option<usize>,
++    names: impl Fn(&T) -> [Option<usize>; 2],
++    ready: impl Fn(&T) -> bool,
++    mut used: impl FnMut(usize) -> bool,
++) -> (Vec<T>, Vec<T>) {
++    let mut kept_names = FastSet::default();
++    ops.into_iter().partition(|op| {
++        let goes = upload_into(op).is_some_and(|t| !ready(op) && !kept_names.contains(&t) && !used(t));
++        if !goes {
++            kept_names.extend(names(op).into_iter().flatten());
++        }
++        goes
++    })
++}
++
++fn split_ops(ops: Vec<Op>, used: impl FnMut(usize) -> bool) -> (Vec<Op>, Vec<Op>) {
++    split(
++        ops,
++        |op| match op {
++            Op::Upload { into, .. } => Some(key(into)),
++            _ => None,
++        },
++        |op| match op {
++            Op::Upload { into, .. } | Op::GpuUpload { into, .. } => [Some(key(into)), None],
++            Op::Copy { from, into, .. } => [Some(key(from)), Some(key(into))],
++            Op::Shows { hosted, .. } => [Some(key(hosted)), None],
++        },
++        |op| match op {
++            Op::Upload { into, .. } => into.ready() || into.texture(crate::texevents::Maker::Drain).is_none(),
++            _ => true,
++        },
++        used,
++    )
++}
++
++impl Early {
++    fn new(host: &Host) -> windows::core::Result<Early> {
++        // SAFETY: plain object creation.
++        unsafe {
++            Ok(Early {
++                queue: host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++                    Type: D3D12_COMMAND_LIST_TYPE_COPY,
++                    ..Default::default()
++                })?,
++                fence: host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
++                sent: 0,
++                waited: 0,
++                held: Vec::new(),
++                lists: Vec::new(),
++                values: FastMap::default(),
++            })
++        }
++    }
++
++    fn completed(&self) -> u64 {
++        // SAFETY: a plain query.
++        unsafe { self.fence.GetCompletedValue() }
++    }
++
++    /// The operations whose copies have run, no longer held.
++    fn settled(&mut self) -> Vec<Vec<Op>> {
++        if self.held.is_empty() {
++            return Vec::new();
++        }
++        let completed = self.completed();
++        self.values.retain(|_, v| *v > completed);
++        let (done, held) = std::mem::take(&mut self.held).into_iter().partition(|(v, _)| *v <= completed);
++        self.held = held;
++        done.into_iter().map(|(_, ops): (u64, Vec<Op>)| ops).collect()
++    }
++
++    /// Sends `ops`, all uploads into made textures in the copy-destination
++    /// state, and signals the fence behind them.
++    fn send(&mut self, host: &Host, ops: Vec<Op>) {
++        let _zone = larp_tracy::zone!("mips: uploads sent ahead", "{}", ops.len());
++        let completed = self.completed();
++        let list = match self.lists.iter().position(|(v, ..)| *v <= completed) {
++            // (Its lease goes back here.)
++            Some(i) => self.lists.swap_remove(i).2,
++            None => match host.closed_list(crate::allocators::COPY) {
++                Some(list) => list,
++                None => fail(format_args!("no list for the mip handles' uploads")),
++            },
++        };
++        let lease = match crate::allocators::open(crate::allocators::COPY, &list) {
++            Ok(lease) => lease,
++            Err(e) => fail(format_args!("the list for the mip handles' uploads did not open ({e})")),
++        };
++        let value = self.sent + 1;
++        // SAFETY: an open list of the queue's type; the textures and buffers
++        // are held until the fence has reached `value`; footprints and
++        // subresources inside them.
++        let sent = unsafe {
++            (|| -> windows::core::Result<()> {
++                for op in &ops {
++                    let Op::Upload { into, buffer, copies } = op else { continue };
++                    let Some(texture) = into.made() else { continue };
++                    for &(subresource, footprint) in copies {
++                        let to = D3D12_TEXTURE_COPY_LOCATION {
++                            pResource: std::mem::transmute_copy(texture),
++                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
++                        };
++                        let from = D3D12_TEXTURE_COPY_LOCATION {
++                            pResource: std::mem::transmute_copy(buffer),
++                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
++                        };
++                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
++                    }
++                }
++                list.Close()?;
++                crate::residency::execute(&self.queue, &[Some(list.cast()?)]);
++                self.queue.Signal(&self.fence, value)
++            })()
++        };
++        if let Err(e) = sent {
++            fail(format_args!("the mip handles' uploads could not be sent ahead ({e})"));
++        }
++        self.sent = value;
++        lease.closed();
++        self.lists.push((value, lease, list));
++        COUNTS[SENT].fetch_add(ops.len() as u64, Relaxed);
++        COUNTS[SENT_KB].fetch_add(ops.iter().map(crate::mips::upload_bytes).sum::<u64>() >> 10, Relaxed);
++        COUNTS[SENDS].fetch_add(1, Relaxed);
++        for op in &ops {
++            if let Op::Upload { into, .. } = op {
++                into.early_drained();
++                self.values.insert(key(into), value);
++            }
++        }
++        self.held.push((value, ops));
++    }
++
++    /// The graphics queue runs nothing sent to it from here on before the
++    /// uploads sent ahead into `textures` have run.
++    fn behind(&mut self, host: &Host, textures: impl Iterator<Item = usize>) {
++        let Some(value) = textures.filter_map(|t| self.values.get(&t).copied()).max() else { return };
++        if value <= self.waited {
++            return;
++        }
++        self.waited = value;
++        COUNTS[SHOWN].fetch_add(1, Relaxed);
++        if self.completed() >= value {
++            return;
++        }
++        // SAFETY: our queue, and a value whose signal is on the copy queue.
++        if let Err(e) = unsafe { host.queues[crate::queues::GRAPHICS].Wait(&self.fence, value) } {
++            fail(format_args!("the graphics queue could not be told to wait for the mip handles' uploads ({e})"));
++        }
++        COUNTS[WAITS].fetch_add(1, Relaxed);
++        crate::cardzones::behind(crate::queues::GRAPHICS, crate::cardzones::WAIT_COPY);
++    }
++}
++
++/// Sends what of `ops` may go on the copy queue; the rest is returned.
++fn send_early(host: &Host, ops: Vec<Op>, used: impl FnMut(usize) -> bool) -> Vec<Op> {
++    if !copy_queue_on() {
++        return ops;
++    }
++    let (goes, kept) = split_ops(ops, used);
++    if !goes.is_empty() {
++        let mut at = early();
++        if at.is_none() {
++            match Early::new(host) {
++                Ok(new) => *at = Some(new),
++                Err(e) => fail(format_args!("no copy queue for the mip handles' uploads ({e})")),
++            }
++        }
++        if let Some(early) = at.as_mut() {
++            early.send(host, goes);
++        }
++    }
++    kept
++}
++
++/// Lets go of what the copies that have run named.
++fn settle() {
++    let done = early().as_mut().map(Early::settled).unwrap_or_default();
++    for ops in done {
++        retire_unique_upload_buffers(ops.iter().filter_map(|op| match op {
++            Op::Upload { buffer, .. } => Some(buffer.clone()),
++            _ => None,
++        }));
++    }
++}
++
+ /// Whether a recording begun with `began` (per texture, whether a drain had
+ /// sent it) still starts from the states the textures are in.
+ fn holds(began: impl IntoIterator<Item = (bool, bool)>) -> bool {
+     began.into_iter().all(|(then, now)| then == now)
+ }
+ 
+-/// `queued` operations wait for a drain: the thread records them if they are
+-/// enough.
+-pub(crate) fn queued(queued: usize) {
+-    if queued < LEAST || !on() || DRAINING.load(Acquire) {
++/// `queued` operations wait for a drain, their uploads of `bytes`: the
++/// thread takes them if they are enough.
++pub(crate) fn queued(queued: usize, bytes: u64) {
++    if !on() || !enough(queued, bytes) || DRAINING.load(Acquire) {
+         return;
+     }
++    wake();
++}
++
++fn wake() {
+     static THREAD: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+     let thread = THREAD.get_or_init(|| {
+         match std::thread::Builder::new().name("larp-mips-record".into()).spawn(run) {
+@@ -112,31 +359,59 @@ fn run() {
+     loop {
+         std::thread::park();
+         let Some(host) = host() else { continue };
++        settle();
+         while !DRAINING.load(Acquire) {
+-            let mut at = open();
+-            if DRAINING.load(Acquire) {
+-                break;
++            // What can take long is done before the drain can be held up by
++            // it: the textures made, an open list at hand.
++            for hosted in crate::mips::unmade_ahead(MOST) {
++                let _ = hosted.texture(crate::texevents::Maker::Drain);
+             }
+-            let ops = crate::mips::take_ahead(LEAST, MOST);
++            let spare = spare().take().unwrap_or_else(|| host.mips_recording());
++            let mut at = open();
++            let ops = if DRAINING.load(Acquire) { Vec::new() } else { crate::mips::take_ahead(enough, MOST) };
+             if ops.is_empty() {
++                drop(at);
++                *self::spare() = Some(spare);
+                 break;
+             }
+             let _zone = larp_tracy::zone!("mips: copies recorded ahead", "{}", ops.len());
+             let began = Instant::now();
+             COUNTS[AHEAD].fetch_add(ops.len() as u64, Relaxed);
+-            at.get_or_insert_with(|| host.mips_recording()).append(ops);
++            let ops = send_early(host, ops, |t| at.as_ref().is_some_and(|r| r.index_of(t)));
++            if ops.is_empty() {
++                drop(at);
++                *self::spare() = Some(spare);
++            } else if let Some(recording) = at.as_mut() {
++                recording.append(ops);
++                drop(at);
++                *self::spare() = Some(spare);
++            } else {
++                at.insert(spare).append(ops);
++            }
+             COUNTS[AHEAD_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+         }
+     }
+ }
+ 
++/// An open list with nothing on it, for the next recording.
++static SPARE: Mutex<Option<Recording>> = Mutex::new(None);
++
++fn spare() -> std::sync::MutexGuard<'static, Option<Recording>> {
++    SPARE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
+ /// Ends a drain: the thread may begin the next recording.
+ struct Draining;
+ 
+ impl Drop for Draining {
+     fn drop(&mut self) {
+         DRAINING.store(false, Release);
+-        queued(crate::mips::waiting());
++        let (waiting, bytes) = crate::mips::waiting();
++        queued(waiting, bytes);
++        // It lets go of what the copies that have run named.
++        if early().as_ref().is_some_and(|e| !e.held.is_empty()) {
++            wake();
++        }
+     }
+ }
+ 
+@@ -148,8 +423,18 @@ const DRAIN_US: usize = 4;
+ const DRAIN_MOST: usize = 5;
+ const WAIT_MOST: usize = 6;
+ const AGAIN: usize = 7;
++/// Uploads sent ahead on the copy queue, their KiB, the sends; the drains
++/// that had such textures on their list, and those of them whose copies had
++/// not run yet (the graphics queue waits).
++const SENT: usize = 8;
++const SENT_KB: usize = 9;
++const SENDS: usize = 10;
++const SHOWN: usize = 11;
++const WAITS: usize = 12;
++/// Uploads the drains' lists made instead, in KiB.
++const DRAWN_KB: usize = 13;
+ /// Since the last report ([`report`]).
+-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
++static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+ 
+ /// Every five seconds with a drain: what was recorded ahead and what by the
+ /// drains, and the drains' time.
+@@ -162,7 +447,8 @@ fn report() {
+         }
+         *last = Some(Instant::now());
+     }
+-    let [drains, ahead, ahead_us, inline, us, most, wait, again] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
++    let [drains, ahead, ahead_us, inline, us, most, wait, again, sent, sent_kb, sends, shown, waits, drawn_kb] =
++        std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+     tracing::info!(
+         drains,
+         ahead,
+@@ -172,6 +458,12 @@ fn report() {
+         longest_us = most,
+         longest_wait_us = wait,
+         again,
++        sent,
++        sent_mb = sent_kb >> 10,
++        sends,
++        shown,
++        waits,
++        list_mb = drawn_kb >> 10,
+         "mip handles: copies recorded ahead and by the drains"
+     );
+ }
+@@ -184,6 +476,11 @@ fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers:
+ }
+ 
+ impl Recording {
++    /// Whether the texture of key `t` ([`key`]) is on the list.
++    fn index_of(&self, t: usize) -> bool {
++        self.seen.iter().any(|s| key(&s.hosted) == t)
++    }
++
+     /// The place of `hosted` in `seen`, entered if new (its texture made if
+     /// it was not). Keeps the Arc pointer identity used by the index
+     /// (larpcity #4404).
+@@ -387,6 +684,22 @@ impl Host {
+             (at.take(), crate::mips::take())
+         };
+         let waited = began.elapsed();
++        // What the copy queue has not been given yet and this drain does not
++        // show goes there too, if it is worth a send.
++        let ops = if on() && ops.iter().map(crate::mips::upload_bytes).sum::<u64>() >= LEAST_BYTES {
++            let mut named = FastSet::default();
++            for op in &ops {
++                match op {
++                    Op::Upload { .. } => {}
++                    Op::GpuUpload { into, .. } => named.extend([key(into)]),
++                    Op::Copy { from, into, .. } => named.extend([key(from), key(into)]),
++                    Op::Shows { hosted, .. } => named.extend([key(hosted)]),
++                }
++            }
++            send_early(self, ops, |t| named.contains(&t) || recorded.as_ref().is_some_and(|r| r.index_of(t)))
++        } else {
++            ops
++        };
+         if recorded.is_none() && ops.is_empty() {
+             return;
+         }
+@@ -414,14 +727,21 @@ impl Host {
+                 }
+                 again
+             }
+-            None => self.mips_recording(),
++            None => {
++                let spare = spare().take();
++                spare.unwrap_or_else(|| self.mips_recording())
++            }
+         };
+         crate::cardzones::layer(&recording.small.1, ahead, "layer: mip handles' copies");
+         recording.append(ops);
+         recording.rest();
+         let Recording { small: (lease, list), seen, ops, .. } = recording;
+         crate::mips::census(ops.iter().flatten());
++        COUNTS[DRAWN_KB].fetch_add(ops.iter().flatten().map(crate::mips::upload_bytes).sum::<u64>() >> 10, Relaxed);
+         crate::cardzones::layer_close(&list);
++        if let Some(early) = early().as_mut() {
++            early.behind(self, seen.iter().map(|s| key(&s.hosted)));
++        }
+         let sent = crate::submitzones::host(|| -> windows::core::Result<()> {
+             // SAFETY: the list's last submission finished and it is open;
+             // what it names is retired below, held until then.
+@@ -511,7 +831,30 @@ impl Host {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::holds;
++    use super::{holds, split};
++
++    /// (texture, is an upload)
++    fn parts(ops: &[(usize, bool)], ready: &[usize], used: &[usize]) -> (Vec<(usize, bool)>, Vec<(usize, bool)>) {
++        split(
++            ops.to_vec(),
++            |o| o.1.then_some(o.0),
++            |o| [Some(o.0), None],
++            |o| ready.contains(&o.0),
++            |t| used.contains(&t),
++        )
++    }
++
++    #[test]
++    fn an_upload_goes_ahead_only_into_a_texture_the_graphics_queue_has_not_named() {
++        // Before its texture is shown: ahead. After, or into a texture a
++        // drain has sent, or one on the open list: not.
++        assert_eq!(parts(&[(1, true), (1, false)], &[], &[]), (vec![(1, true)], vec![(1, false)]));
++        assert_eq!(parts(&[(1, false), (1, true)], &[], &[]), (vec![], vec![(1, false), (1, true)]));
++        assert_eq!(parts(&[(1, true), (2, true)], &[1], &[]), (vec![(2, true)], vec![(1, true)]));
++        assert_eq!(parts(&[(1, true), (2, true)], &[], &[2]), (vec![(1, true)], vec![(2, true)]));
++        // One that stays keeps the later ones into its texture with it.
++        assert_eq!(parts(&[(1, true), (1, true)], &[], &[1]), (vec![], vec![(1, true), (1, true)]));
++    }
+ 
+     #[test]
+     fn a_recording_holds_only_while_no_texture_changed_under_it() {
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 7024f40..36cce3d 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -691,32 +691,75 @@ static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+ fn queue(ops: impl IntoIterator<Item = Op>) {
+     let waiting = {
+         let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+-        queued.extend(ops);
++        enqueue(&mut queued, ops);
+         queued.len()
+     };
+-    crate::host::mipsend::queued(waiting);
++    crate::host::mipsend::queued(waiting, OPS_BYTES.load(Relaxed));
+ }
+ 
+-/// How many operations wait for a drain.
+-pub(crate) fn waiting() -> usize {
+-    OPS.lock().unwrap_or_else(|e| e.into_inner()).len()
++/// The bytes the uploads in [`OPS`] copy; written under its lock.
++static OPS_BYTES: AtomicU64 = AtomicU64::new(0);
++
++fn enqueue(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
++    let before = queued.len();
++    queued.extend(ops);
++    OPS_BYTES.fetch_add(queued[before..].iter().map(upload_bytes).sum(), Relaxed);
++}
++
++/// The bytes an upload copies; 0 for any other operation.
++pub(crate) fn upload_bytes(op: &Op) -> u64 {
++    let Op::Upload { copies, .. } = op else { return 0 };
++    copies.iter().map(|(_, f)| u64::from(f.Footprint.RowPitch) * rows(&f.Footprint) * u64::from(f.Footprint.Depth)).sum()
++}
++
++/// The rows (of blocks) of a footprint.
++fn rows(f: &D3D12_SUBRESOURCE_FOOTPRINT) -> u64 {
++    // The block-compressed formats: BC1 to BC5, then BC6H and BC7.
++    let blocks = matches!(f.Format.0, 70..=84 | 94..=99);
++    u64::from(if blocks { f.Height.div_ceil(4) } else { f.Height })
++}
++
++/// The textures not made yet of the first `most` operations waiting.
++pub(crate) fn unmade_ahead(most: usize) -> Vec<Arc<Hosted>> {
++    let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
++    queued
++        .iter()
++        .take(most)
++        .filter_map(|op| match op {
++            Op::Upload { into, .. } | Op::GpuUpload { into, .. } | Op::Copy { into, .. } => Some(into),
++            Op::Shows { .. } => None,
++        })
++        .filter(|h| h.made().is_none() && !h.unmade())
++        .cloned()
++        .collect()
++}
++
++/// How many operations wait for a drain, and the bytes their uploads copy.
++pub(crate) fn waiting() -> (usize, u64) {
++    let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
++    (queued.len(), OPS_BYTES.load(Relaxed))
+ }
+ 
+ /// The first `most` of what waits for the next drain, to be recorded ahead
+-/// of it (`crate::host::mipsend`); none if fewer than `least` wait.
+-pub(crate) fn take_ahead(least: usize, most: usize) -> Vec<Op> {
++/// of it (`crate::host::mipsend`); none if what waits is not `enough`
++/// (operations, bytes uploaded).
++pub(crate) fn take_ahead(enough: impl FnOnce(usize, u64) -> bool, most: usize) -> Vec<Op> {
+     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+-    if queued.len() < least {
++    if queued.is_empty() || !enough(queued.len(), OPS_BYTES.load(Relaxed)) {
+         return Vec::new();
+     }
+     let n = queued.len().min(most);
+-    queued.drain(..n).collect()
++    let taken: Vec<Op> = queued.drain(..n).collect();
++    OPS_BYTES.fetch_sub(taken.iter().map(upload_bytes).sum(), Relaxed);
++    taken
+ }
+ 
+ /// What waits for the submission about to start, in order.
+ pub(crate) fn take() -> Vec<Op> {
+     land_frame();
+-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
++    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
++    OPS_BYTES.store(0, Relaxed);
++    std::mem::take(&mut *queued)
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -1503,7 +1546,7 @@ pub(crate) fn census<'a>(ops: impl IntoIterator<Item = &'a Op>) {
+     if !*ON.get_or_init(|| std::env::var("LARP_MIPS_CENSUS").as_deref() == Ok("1")) {
+         return;
+     }
+-    let (mut uploads, mut upload_bytes, mut gpu, mut gpu_px, mut copies, mut copy_px, mut shows) = (0u32, 0u64, 0u32, 0u64, 0u32, 0u64, 0u32);
++    let (mut uploads, mut bytes, mut gpu, mut gpu_px, mut copies, mut copy_px, mut shows) = (0u32, 0u64, 0u32, 0u64, 0u32, 0u64, 0u32);
+     let px = |h: &crate::texevents::Hosted, sub: u32| {
+         let d = h.desc();
+         let level = sub % u32::from(d.MipLevels.max(1));
+@@ -1513,7 +1556,7 @@ pub(crate) fn census<'a>(ops: impl IntoIterator<Item = &'a Op>) {
+         match op {
+             Op::Upload { copies: c, .. } => {
+                 uploads += c.len() as u32;
+-                upload_bytes += c.iter().map(|(_, f)| u64::from(f.Footprint.RowPitch) * u64::from(f.Footprint.Height) * u64::from(f.Footprint.Depth)).sum::<u64>();
++                bytes += upload_bytes(op);
+             }
+             Op::GpuUpload { into, subresource, .. } => {
+                 gpu += 1;
+@@ -1526,11 +1569,11 @@ pub(crate) fn census<'a>(ops: impl IntoIterator<Item = &'a Op>) {
+             Op::Shows { .. } => shows += 1,
+         }
+     }
+-    if upload_bytes + gpu_px + copy_px >= 4 << 20 {
++    if bytes + gpu_px + copy_px >= 4 << 20 {
+         tracing::info!(
+             frame = crate::frame::current(),
+             uploads,
+-            upload_mb = upload_bytes >> 20,
++            upload_mb = bytes >> 20,
+             gpu_detiles = gpu,
+             gpu_mpx = gpu_px >> 20,
+             copies,
+@@ -2543,10 +2586,10 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
+     add(EXCHANGED, 1);
+     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
+-    queued.extend(ops);
++    enqueue(&mut queued, ops);
+     let waiting = queued.len();
+     drop(queued);
+-    crate::host::mipsend::queued(waiting);
++    crate::host::mipsend::queued(waiting, OPS_BYTES.load(Relaxed));
+ }
+ 
+ /// A plain image of a texture's level ([`cpu_image`]: level 0;
+@@ -3324,7 +3367,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
+                 // The entry and the inline detile's ops publish together.
+                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+                 crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
+-                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]));
++                enqueue(&mut queued, upload.into_iter().chain([Op::Shows { handle, hosted }]));
+             }
+         }
+         handle
+diff --git a/crates/larp-gpu/src/texevents.rs b/crates/larp-gpu/src/texevents.rs
+index 2f130db..65acf64 100644
+--- a/crates/larp-gpu/src/texevents.rs
++++ b/crates/larp-gpu/src/texevents.rs
+@@ -844,7 +844,7 @@ impl Hosted {
+         self.early_state.dealt_with();
+     }
+ 
+-    fn early_drained(&self) {
++    pub(crate) fn early_drained(&self) {
+         self.early_state.drained(&UNDRAINED);
+     }
+ 

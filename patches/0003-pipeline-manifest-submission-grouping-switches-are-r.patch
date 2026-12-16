@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 03/28] pipeline manifest: submission grouping switches are
+ runtime-only
+
+---
+ crates/larp-gpu/src/pipeline/manifest.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 0f9dfc9..63c0032 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -67,6 +67,11 @@ const RUNTIME_ONLY: &[&str] = &[
+     // post-processing settings are hashed separately in identity_now.
+     "LARP_DATA_DIR",
+     "LARP_UPLOAD_ARENA_SHARED",
++    // How submissions are grouped and sent: no pipeline follows from it.
++    "LARP_SEND_AS_PREPARED",
++    "LARP_SEND_AS_PREPARED_PARTS",
++    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
++    "LARP_COALESCE_SENDS",
+     "LARP_UPLOAD_ARENA_AHEAD",
+     "LARP_HEAP_GROW_ONE",
+     "LARP_UPLOAD_HEAP_RETAIN",

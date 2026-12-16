@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 01/28] larp-gpu: headroom under Wine off the card's budget,
+ LARP_CARD_RESERVE_MB and LARP_CARD_BUDGET_MB (pr 1058's rule on v0.7.2)
+
+---
+ crates/larp-gpu/src/cardmem.rs           | 41 ++++++++++++++++++++++--
+ crates/larp-gpu/src/pipeline/manifest.rs |  3 ++
+ 2 files changed, 42 insertions(+), 2 deletions(-)
+
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 9c015e2..e8dbead 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -202,11 +202,48 @@ fn refresh_look(l: &mut Look) {
+     }
+ }
+ 
++/// An amount in MB from the environment variable `name`, in bytes; `None`:
++/// not set, or no number.
++fn env_mb(name: &str) -> Option<u64> {
++    std::env::var(name).ok()?.trim().parse::<u64>().ok().map(|mb| mb.saturating_mul(1 << 20))
++}
++
++/// `LARP_CARD_BUDGET_MB`: a budget as `--card-budget`'s, in bytes; 0: none.
++static ENV_BUDGET: std::sync::LazyLock<u64> =
++    std::sync::LazyLock::new(|| env_mb("LARP_CARD_BUDGET_MB").unwrap_or(0));
++
++/// `LARP_CARD_RESERVE_MB`: the headroom taken off the system's budget, in
++/// bytes ([`headroom`]); `None`: the default. `0` takes none.
++static ENV_RESERVE: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| env_mb("LARP_CARD_RESERVE_MB"));
++
++/// The bounds of the default headroom under Wine ([`headroom`]).
++const HEADROOM_LEAST: u64 = 384 << 20;
++const HEADROOM_MOST: u64 = 1 << 30;
++
++/// What is taken off the system's budget before the layer goes by it
++/// (pr 1058): `asked` where it is set; else nothing on Windows and, under
++/// Wine, a twelfth of the budget between the bounds. Under Wine the driver's
++/// figures leave part of the use out and a full card ends the process.
++fn headroom(system: u64, asked: Option<u64>, wine: bool) -> u64 {
++    let headroom = match asked {
++        Some(bytes) => bytes,
++        None if wine => (system / 12).clamp(HEADROOM_LEAST, HEADROOM_MOST),
++        None => 0,
++    };
++    headroom.min(system / 2)
++}
++
++/// The budget the layer goes by: the system's less `headroom`, or the
++/// lowest of `asked` (each 0 for none) where that is lower.
++fn effective(system: u64, headroom: u64, asked: [u64; 2]) -> u64 {
++    asked.into_iter().filter(|&a| a != 0).fold(system.saturating_sub(headroom), u64::min)
++}
++
+ /// Sample after a large allocation without resetting this frame's placement accounting.
+ pub(crate) fn fresh_figures() -> Option<Figures> {
+-    let asked = ASKED.load(Relaxed);
++    let asked = [ASKED.load(Relaxed), *ENV_BUDGET];
+     crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+-        budget: if asked == 0 { system } else { system.min(asked) },
++        budget: effective(system, headroom(system, *ENV_RESERVE, crate::host::on_wine()), asked),
+         system,
+         used,
+     })
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 4aa7873..0f9dfc9 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -60,6 +60,9 @@ const RECORD: usize = 32;
+ /// runtime knobs, logging, UI/presentation toggles, stall and crash
+ /// diagnostics, and this switch itself.
+ const RUNTIME_ONLY: &[&str] = &[
++    // The card's budget: memory, not descriptions.
++    "LARP_CARD_BUDGET_MB",
++    "LARP_CARD_RESERVE_MB",
+     // Profile storage is independent of pipeline descriptions. The actual
+     // post-processing settings are hashed separately in identity_now.
+     "LARP_DATA_DIR",

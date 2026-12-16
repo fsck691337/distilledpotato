@@ -1,0 +1,7 @@
+# A through the intro on a warm start: the world loads about 39 s in, so the last press is at 32 s
+12s press A 200
+16s press A 200
+20s press A 200
+24s press A 200
+28s press A 200
+32s press A 200

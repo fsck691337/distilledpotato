@@ -1,0 +1,10 @@
+# A through the intro and setup
+12s press A 200
+16s press A 200
+20s press A 200
+24s press A 200
+28s press A 200
+32s press A 200
+36s press A 200
+40s press A 200
+44s press A 200

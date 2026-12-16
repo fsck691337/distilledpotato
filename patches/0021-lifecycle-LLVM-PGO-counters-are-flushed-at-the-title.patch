@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH 21/28] lifecycle: LLVM PGO counters are flushed at the title's
+ end
+
+---
+ crates/larp-hle/src/modules/lifecycle.rs | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/crates/larp-hle/src/modules/lifecycle.rs b/crates/larp-hle/src/modules/lifecycle.rs
+index 66954e5..0fd844b 100644
+--- a/crates/larp-hle/src/modules/lifecycle.rs
++++ b/crates/larp-hle/src/modules/lifecycle.rs
+@@ -322,6 +322,16 @@ fn end() {
+     super::gameinput::shutdown();
+     // Compiled host pipelines kept for the next run.
+     larp_gpu::pipeline::save_pipeline_cache();
++    // Flush LLVM PGO counters before TerminateProcess bypasses CRT atexit.
++    #[cfg(vodka_pgo_generate)]
++    {
++        unsafe extern "C" {
++            fn __llvm_profile_write_file() -> i32;
++        }
++        // SAFETY: linked by rustc's profiler_builtins when built with -C profile-generate.
++        let rc = unsafe { __llvm_profile_write_file() };
++        tracing::info!(rc, "pgo: flushed LLVM profile counters before TerminateProcess");
++    }
+     // SAFETY: ends this process, as the console ends a suspended title.
+     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+ }

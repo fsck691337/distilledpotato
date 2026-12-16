@@ -1,0 +1,71 @@
+#!/bin/bash
+# vodka-bench <label> [seconds]: one measured run on the desktop, closed cleanly at the end (a close flushes PGO counters).
+#   VODKA_DIR       build folder (vodka-run's default: ~/Games/Vodka)
+#   BENCH_SCRIPT    LARP_INPUT_SCRIPT file (scripted pad on slot 0)
+#   BENCH_SHOT_S    seconds between screenshots (default 10, 0 for none)
+#   BENCH_NOCAP=1   no LARP_CAPTURE at all (its captures at frame 4096, 8192... each cost a 70 ms frame)
+#   BENCH_PROFRAW   folder for LLVM_PROFILE_FILE (instrumented builds)
+#   any LARP_* / VODKA_* variable passes through to vodka-run.
+#   BENCH_WARMUP    seconds left out of the figures (default 30)
+#   BENCH_ARGS      words added to vodka.exe run (run.sh options, then -- and vodka run options: -- --card-budget 7000)
+# Output: ~/.cache/vodka-bench/<time>-<label>/ (vodka.log, samples.tsv, gpu.csv, cap/*.png, summary.txt).
+set -u
+label=${1:?label} secs=${2:-180} shot=${BENCH_SHOT_S:-10}
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+OUT="$(readlink -f "$HOME/.cache")/vodka-bench/$(date +%Y%m%d-%H%M%S)-$label"
+mkdir -p "$OUT/cap"
+winpath() { printf 'Z:%s' "$(printf '%s' "$1" | tr / '\\')"; }
+
+# Under Wine the game process's argv[0] is the Windows path of vodka.exe (its comm is a thread name).
+game_pid() { pgrep -f '^[A-Z]:\\.*\\vodka\.exe ' | head -1; }
+[ -z "$(game_pid)" ] || { echo "vodka-bench: vodka.exe is already running" >&2; exit 1; }
+# A bench names every setting itself: vodka-run's play settings stay out.
+export VODKA_PLAY="${VODKA_PLAY:-0}"
+export DISPLAY="${DISPLAY:-:1}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+[ -n "${XAUTHORITY:-}" ] || XAUTHORITY="$(ls /run/user/"$(id -u)"/xauth_* 2>/dev/null | head -1)"; export XAUTHORITY
+[ "${BENCH_NOCAP:-0}" = 1 ] || export LARP_CAPTURE="$(winpath "$OUT/cap")"
+[ -z "${BENCH_SCRIPT:-}" ] || { cp "$BENCH_SCRIPT" "$OUT/input.txt"; export LARP_INPUT_SCRIPT="$(winpath "$OUT/input.txt")"; }
+[ -z "${BENCH_PROFRAW:-}" ] || { mkdir -p "$BENCH_PROFRAW"; export LLVM_PROFILE_FILE="$(winpath "$BENCH_PROFRAW")\\vodka-%p-%m.profraw"; }
+
+{ echo "label=$label seconds=$secs build=$(readlink -f "${VODKA_DIR:-$HOME/Games/Vodka}")"
+  grep -E '^(commit|base|series|cpu|codegen)' "${VODKA_DIR:-$HOME/Games/Vodka}/SOURCE.txt" 2>/dev/null
+  env | grep -E '^(LARP_|VODKA_|LLVM_PROFILE)' | sort; } > "$OUT/run.txt"
+
+disks() { awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z])$/ {s+=$10} END {print s+0}' /proc/diskstats; }
+w0=$(disks)
+setsid "$ROOT/bin/vodka-run" ${BENCH_ARGS:-} > "$OUT/vodka.log" 2>&1 < /dev/null &
+runner=$!
+nvidia-smi --query-gpu=timestamp,utilization.gpu,clocks.gr,power.draw,memory.used,temperature.gpu,clocks.mem,pstate --format=csv,noheader,nounits -l 1 > "$OUT/gpu.csv" 2>/dev/null &
+smi=$!
+
+pid=
+for _ in $(seq 120); do pid=$(game_pid); [ -n "$pid" ] && break; kill -0 $runner 2>/dev/null || break; sleep 1; done
+[ -n "$pid" ] || { echo "vodka-bench: vodka.exe never started (see $OUT/vodka.log)" >&2; kill $smi; exit 1; }
+hz=$(getconf CLK_TCK); t0=$(date +%s)
+printf 't\tcpu_s\trss_mb\tthreads\n' > "$OUT/samples.tsv"
+while kill -0 "$pid" 2>/dev/null; do
+    now=$(( $(date +%s) - t0 ))
+    read -r u s th rss < <(awk '{print $14, $15, $20, $24}' /proc/"$pid"/stat 2>/dev/null) || break
+    printf '%s\t%.2f\t%d\t%s\n' "$now" "$(echo "($u+$s)/$hz" | bc -l)" $(( rss * 4 / 1024 )) "$th" >> "$OUT/samples.tsv"
+    [ "$shot" != 0 ] && [ $((now % shot)) = 0 ] && : > "$OUT/cap/now"
+    [ "$now" -ge "$secs" ] && break
+    sleep 1
+done
+
+# A close the title sees (WM_DELETE_WINDOW): it suspends, saves and flushes before it ends.
+if kill -0 "$pid" 2>/dev/null; then
+    for w in $(xdotool search --pid "$pid" 2>/dev/null); do xdotool windowquit "$w" 2>/dev/null; done
+    for _ in $(seq 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+fi
+if kill -0 "$pid" 2>/dev/null; then
+    echo "vodka-bench: no clean end in 60 s, killing the prefix" >> "$OUT/summary.txt"
+    WINEPREFIX="$HOME/.local/share/vodka/proton/pfx" "${PROTONPATH:-$HOME/.local/share/Steam/steamapps/common/Proton - Experimental}/files/bin/wineserver" -k
+fi
+wait $runner 2>/dev/null; kill $smi 2>/dev/null
+w1=$(disks)
+
+{ echo "disk writes during run: $(( (w1 - w0) * 512 / 1048576 )) MiB"
+  python3 -I "$ROOT/bin/bench-stats.py" "$OUT/vodka.log" "$OUT/samples.tsv" "$OUT/gpu.csv" "${BENCH_WARMUP:-30}"
+  grep -cE 'ERROR|panicked' "$OUT/vodka.log" | sed 's/^/log errors: /'
+  grep -m3 -E 'title: ending|pgo: flushed' "$OUT/vodka.log"; } >> "$OUT/summary.txt"
+cat "$OUT/summary.txt"; echo "$OUT"

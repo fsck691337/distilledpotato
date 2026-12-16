@@ -1,0 +1,54 @@
+#!/bin/bash
+# driver-update: nvdriver (github.com/nvdriver/nvdriver) at a fixed commit with driver/patches on top, built for the running
+# kernel into ~/Games/vodka-driver/<kernel>. Nothing is installed and nothing is loaded: vodka-play loads it for the game only.
+# Run it again after a kernel or NVIDIA update. Needs NVIDIA's open kernel modules and userspace 620.85.02 installed.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+mkdir -p "$HOME/Games"; DRV="$(readlink -f "$HOME/Games")/vodka-driver"; K=$(uname -r); OUT="$DRV/$K"
+BASE=$(cat "$ROOT/driver/BASE") TREE=$(cat "$ROOT/driver/TREE") V=620.85.02 FW=580.178.04 RV=1.100.0
+KEY=108F66205EAEB0AAA8DD5E1C85AB96E6FA1BE5FE H=x86_64-unknown-linux-gnu
+FWSHA=3b89a63f2e7a0b496113d6e727564e902456fd81017b21d35d3eaba76b24dab2   # gsp_ga10x.bin of 580.178.04
+die() { echo "driver-update: $*" >&2; exit 1; }
+for t in git make gcc curl gpg python3 pkg-config zstd xz modinfo; do command -v $t > /dev/null || die "$t is missing"; done
+[ -d "/lib/modules/$K/build" ] || die "no headers for kernel $K (after a kernel update: reboot first)"
+[ "$(modinfo -F version nvidia-modeset 2>/dev/null)" = $V ] || die "the installed NVIDIA kernel modules are $(modinfo -F version nvidia-modeset 2>/dev/null || echo none), not $V"
+case "$(modinfo -F license nvidia-modeset)" in *MIT*) ;; *) die "these are NVIDIA's closed kernel modules: install the open ones (nvidia-open)" ;; esac
+W=$(mktemp -d); trap 'rm -rf "$W"' EXIT; mkdir -p "$DRV"
+
+TC="$DRV/rust-$RV"
+if [ ! -x "$TC/bin/rustc" ]; then
+    echo "Rust $RV, signed by its release key"
+    mkdir -m 700 "$W/gpg"; mkdir "$W/dl" "$W/tc"; export GNUPGHOME="$W/gpg"
+    curl -fsSL --proto '=https' -o "$W/key" https://static.rust-lang.org/rust-key.gpg.ascii; gpg -q --import "$W/key" 2> /dev/null
+    for f in rustc-$RV-$H rust-std-$RV-$H rust-std-$RV-x86_64-unknown-none; do
+        for e in tar.xz tar.xz.asc; do curl -fsSL --proto '=https' -o "$W/dl/$f.$e" "https://static.rust-lang.org/dist/$f.$e"; done
+        gpg --status-fd 1 --verify "$W/dl/$f.tar.xz.asc" "$W/dl/$f.tar.xz" 2> /dev/null | grep -q "VALIDSIG.*$KEY" || die "$f is not signed by the Rust release key"
+        tar -xJf "$W/dl/$f.tar.xz" -C "$W/dl"
+    done
+    cp -a "$W/dl/rustc-$RV-$H/rustc/." "$W/dl/rust-std-$RV-$H/rust-std-$H/." "$W/dl/rust-std-$RV-x86_64-unknown-none/rust-std-x86_64-unknown-none/." "$W/tc/"
+    rm -rf "$TC.part"; cp -a "$W/tc" "$TC.part"; mv "$TC.part" "$TC"; unset GNUPGHOME
+fi
+
+if [ "$(sha256sum "$DRV/firmware/nvidia/$FW/gsp_ga10x.bin" 2> /dev/null | cut -c1-64)" != $FWSHA ]; then
+    echo "the card's firmware $FW, out of NVIDIA's own package (380 MB)"
+    R=NVIDIA-Linux-x86_64-$FW.run
+    curl -fL --progress-bar --proto '=https' -o "$W/$R" "https://us.download.nvidia.com/XFree86/Linux-x86_64/$FW/$R"
+    (cd "$W" && sh "$R" --extract-only --target "$W/nv" > /dev/null)
+    [ "$(sha256sum "$W/nv/firmware/gsp_ga10x.bin" | cut -c1-64)" = $FWSHA ] || die "gsp_ga10x.bin is not the expected one"
+    mkdir -p "$DRV/firmware/nvidia/$FW"; cp "$W/nv/firmware/gsp_ga10x.bin" "$DRV/firmware/nvidia/$FW/"; rm -rf "$W/nv" "$W/$R"
+fi
+
+echo "nvdriver ${BASE:0:8} with driver/patches"
+git clone -q https://github.com/nvdriver/nvdriver "$W/src"; git -C "$W/src" -c advice.detachedHead=false checkout -q "$BASE"
+GIT_COMMITTER_NAME=driver-update GIT_COMMITTER_EMAIL=driver-update@localhost git -C "$W/src" -c core.hooksPath=/dev/null am -q "$ROOT"/driver/patches/*.patch
+[ "$(git -C "$W/src" rev-parse 'HEAD^{tree}')" = "$TREE" ] || die "the patched source is not the expected one"
+env PATH="$TC/bin:/usr/bin:/bin" make -C "$W/src" RUSTC="$TC/bin/rustc" modeset-bridge > "$DRV/build.log" 2>&1 || { tail -20 "$DRV/build.log"; die "the build stopped (log: $DRV/build.log)"; }
+rm -rf "$OUT.part"; mkdir "$OUT.part"
+cp "$W/src/kernel-open/nvidia_rs.ko" "$W/src/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" "$OUT.part/"
+for m in nvidia-modeset nvidia-drm; do
+    f=$(modinfo -n $m)
+    case $f in *.zst) zstd -dqc "$f" ;; *.xz) xz -dc "$f" ;; *.gz) gzip -dc "$f" ;; *) cat "$f" ;; esac > "$OUT.part/$m.ko"
+done
+# shellcheck disable=SC2046
+gcc -O2 -Wall -o "$OUT.part/kms-off" "$ROOT/tools/kms-off/kms-off.c" $(pkg-config --cflags --libs libdrm)
+rm -rf "$OUT"; mv "$OUT.part" "$OUT"; echo "driver for $K in $OUT; next: vodka-play check"

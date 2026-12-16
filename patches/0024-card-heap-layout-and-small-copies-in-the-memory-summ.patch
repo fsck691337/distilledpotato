@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH 24/28] card heap layout and small copies in the memory summary
+
+---
+ crates/larp-gpu/src/cardmem.rs   |  5 +++++
+ crates/larp-gpu/src/heaps.rs     | 25 ++++++++++++++++++++++
+ crates/larp-gpu/src/ownedslab.rs | 36 ++++++++++++++++++++++++++++++++
+ crates/larp-gpu/src/shadow.rs    |  8 +++++--
+ 4 files changed, 72 insertions(+), 2 deletions(-)
+
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index e8dbead..8c01953 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -621,6 +621,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
+         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+         "card memory summary"
+     );
++    tracing::info!(
++        buffer_heaps = %crate::heaps::card_layout(),
++        copies = %crate::ownedslab::layout(),
++        "card memory layout"
++    );
+     #[cfg(feature = "diagnostics")]
+     placeline::pressure_log::summary();
+ }
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index c1457e6..8c93b67 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -644,6 +644,31 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
+     Some((heap, number, 0))
+ }
+ 
++/// The card's heaps of each kind, for the card memory summary: how many,
++/// their MB, the MB free in them, the largest free piece, and how many are
++/// under a quarter full.
++pub(crate) fn card_layout() -> String {
++    CARD_KINDS
++        .map(|kind| {
++            let pool = pool(kind);
++            let [mut heaps, mut bytes, mut free, mut largest, mut sparse] = [0u64; 5];
++            for h in pool.heaps.iter().flatten() {
++                heaps += 1;
++                bytes += h.size;
++                free += h.free_bytes;
++                largest = largest.max(h.free.values().copied().max().unwrap_or(0));
++                sparse += u64::from(h.free_bytes > h.size / 4 * 3);
++            }
++            format!(
++                "{kind:?} {heaps} heaps {} MB, free {} (largest {}), {sparse} under a quarter full",
++                bytes >> 20,
++                free >> 20,
++                largest >> 20
++            )
++        })
++        .join("; ")
++}
++
+ /// Gives a placed buffer's piece back ([`put_back`]), counted.
+ fn give(kind: Kind, heap: usize, at: u64, len: u64) {
+     put_back(kind, heap, at, len);
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index 111ef02..ffd75ff 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -73,11 +73,45 @@ impl Drop for Book {
+ pub(crate) struct Placed {
+     book: Arc<Book>,
+     bytes: u64,
++    /// The bytes asked for, once counted as a small copy ([`Placed::small`]).
++    small: Option<u64>,
++}
++
++/// Copies alive of at most [`SMALL`] bytes on the card: how many, and the
++/// bytes they need of the 64 KiB each takes.
++const SMALL: u64 = 48 << 10;
++static SMALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++impl Placed {
++    /// Counts the copy among the small ones if its `len` bytes are few.
++    pub(crate) fn small(&mut self, len: u64) {
++        if len <= SMALL && self.small.is_none() {
++            SMALLS[0].fetch_add(1, Relaxed);
++            SMALLS[1].fetch_add(len, Relaxed);
++            self.small = Some(len);
++        }
++    }
++}
++
++/// The card's heaps of copies in words, for the card memory summary.
++pub(crate) fn layout() -> String {
++    let [n, need] = SMALLS.each_ref().map(|n| n.load(Relaxed));
++    format!(
++        "kept {} MB for {} alive; {n} small copies take {} MB for {}",
++        COUNTS.kept.load(Relaxed) >> 20,
++        COUNTS.live.load(Relaxed) >> 20,
++        (n * ALIGN) >> 20,
++        need >> 20
++    )
+ }
+ 
+ impl Drop for Placed {
+     fn drop(&mut self) {
+         self.book.counts.live.fetch_sub(self.bytes, Relaxed);
++        if let Some(len) = self.small {
++            SMALLS[0].fetch_sub(1, Relaxed);
++            SMALLS[1].fetch_sub(len, Relaxed);
++        }
+     }
+ }
+ 
+@@ -145,6 +179,7 @@ impl<H: Clone> Slabs<H> {
+             let placed = Placed {
+                 book: n.book.clone(),
+                 bytes,
++                small: None,
+             };
+             out.placed = Some((n.heap.clone(), at, placed));
+             return out;
+@@ -163,6 +198,7 @@ impl<H: Clone> Slabs<H> {
+         let placed = Placed {
+             book: book.clone(),
+             bytes,
++            small: None,
+         };
+         self.now = Some(Now {
+             heap: heap.clone(),
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 871ee42..10980f4 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -2499,7 +2499,8 @@ impl Shadow {
+         // committed buffer is.
+         let mut slab = None;
+         let pooled = pooled.or_else(|| {
+-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
++            let (heap, offset, mut placed) = crate::ownedslab::place(size)?;
++            placed.small(len);
+             let buffer = host()?
+                 .owned_title_buffer(size, Some((&heap, offset)))
+                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+@@ -2710,7 +2711,10 @@ impl Shadow {
+         let (buffer, object_direct, slab) = match direct {
+             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+             None => match crate::ownedslab::shadow_buffer(size, false) {
+-                Some((buffer, placed)) => (buffer, None, Some(placed)),
++                Some((buffer, mut placed)) => {
++                    placed.small(len);
++                    (buffer, None, Some(placed))
++                }
+                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+             },
+         };

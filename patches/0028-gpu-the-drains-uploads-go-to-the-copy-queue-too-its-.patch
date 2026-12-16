@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH 28/28] gpu: the drains' uploads go to the copy queue too, its
+ lists opened before the drains can wait
+
+---
+ crates/larp-gpu/src/host/mipsend.rs | 111 +++++++++++++++++++---------
+ 1 file changed, 75 insertions(+), 36 deletions(-)
+
+diff --git a/crates/larp-gpu/src/host/mipsend.rs b/crates/larp-gpu/src/host/mipsend.rs
+index 11d92cd..4cf82d0 100644
+--- a/crates/larp-gpu/src/host/mipsend.rs
++++ b/crates/larp-gpu/src/host/mipsend.rs
+@@ -52,6 +52,11 @@ struct Seen {
+     state: D3D12_RESOURCE_STATES,
+     /// Whether a drain had sent it when the recording first named it.
+     ready: bool,
++    /// Named by a card copy or a show: an upload queued later may not go
++    /// ahead of those. (Filling other pieces of it alone bars nothing: the
++    /// whole list runs behind the copy queue's part, and finds the texture
++    /// in the copy-destination state either way.)
++    bars: bool,
+ }
+ 
+ /// What one operation does, its textures resolved to places in `seen`.
+@@ -159,7 +164,9 @@ fn split_ops(ops: Vec<Op>, used: impl FnMut(usize) -> bool) -> (Vec<Op>, Vec<Op>
+             _ => None,
+         },
+         |op| match op {
+-            Op::Upload { into, .. } | Op::GpuUpload { into, .. } => [Some(key(into)), None],
++            // (Other pieces of the texture: [`Seen::bars`].)
++            Op::GpuUpload { .. } => [None, None],
++            Op::Upload { into, .. } => [Some(key(into)), None],
+             Op::Copy { from, into, .. } => [Some(key(from)), Some(key(into))],
+             Op::Shows { hosted, .. } => [Some(key(hosted)), None],
+         },
+@@ -195,6 +202,13 @@ impl Early {
+         unsafe { self.fence.GetCompletedValue() }
+     }
+ 
++    /// A list whose copies have run, to be opened again; its lease goes back.
++    fn finished_list(&mut self) -> Option<ID3D12GraphicsCommandList> {
++        let completed = self.completed();
++        let i = self.lists.iter().position(|(v, ..)| *v <= completed)?;
++        Some(self.lists.swap_remove(i).2)
++    }
++
+     /// The operations whose copies have run, no longer held.
+     fn settled(&mut self) -> Vec<Vec<Op>> {
+         if self.held.is_empty() {
+@@ -211,19 +225,8 @@ impl Early {
+     /// state, and signals the fence behind them.
+     fn send(&mut self, host: &Host, ops: Vec<Op>) {
+         let _zone = larp_tracy::zone!("mips: uploads sent ahead", "{}", ops.len());
+-        let completed = self.completed();
+-        let list = match self.lists.iter().position(|(v, ..)| *v <= completed) {
+-            // (Its lease goes back here.)
+-            Some(i) => self.lists.swap_remove(i).2,
+-            None => match host.closed_list(crate::allocators::COPY) {
+-                Some(list) => list,
+-                None => fail(format_args!("no list for the mip handles' uploads")),
+-            },
+-        };
+-        let lease = match crate::allocators::open(crate::allocators::COPY, &list) {
+-            Ok(lease) => lease,
+-            Err(e) => fail(format_args!("the list for the mip handles' uploads did not open ({e})")),
+-        };
++        let at_hand = COPY_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take();
++        let (lease, list) = at_hand.unwrap_or_else(|| open_copy_list(host, self.finished_list()));
+         let value = self.sent + 1;
+         // SAFETY: an open list of the queue's type; the textures and buffers
+         // are held until the fence has reached `value`; footprints and
+@@ -291,6 +294,30 @@ impl Early {
+     }
+ }
+ 
++/// An open list for the next send ([`Early::send`]): opening one can take
++/// milliseconds, so the thread does it before it takes a lock the drain may
++/// wait for.
++static COPY_SPARE: Mutex<Option<Small>> = Mutex::new(None);
++
++fn open_copy_list(host: &Host, finished: Option<ID3D12GraphicsCommandList>) -> Small {
++    let Some(list) = finished.or_else(|| host.closed_list(crate::allocators::COPY)) else {
++        fail(format_args!("no list for the mip handles' uploads"));
++    };
++    match crate::allocators::open(crate::allocators::COPY, &list) {
++        Ok(lease) => (lease, list),
++        Err(e) => fail(format_args!("the list for the mip handles' uploads did not open ({e})")),
++    }
++}
++
++fn copy_list_at_hand(host: &Host) {
++    let have = COPY_SPARE.lock().unwrap_or_else(|e| e.into_inner()).is_some();
++    if !have && copy_queue_on() {
++        let finished = early().as_mut().and_then(Early::finished_list);
++        let small = open_copy_list(host, finished);
++        *COPY_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = Some(small);
++    }
++}
++
+ /// Sends what of `ops` may go on the copy queue; the rest is returned.
+ fn send_early(host: &Host, ops: Vec<Op>, used: impl FnMut(usize) -> bool) -> Vec<Op> {
+     if !copy_queue_on() {
+@@ -366,8 +393,10 @@ fn run() {
+             for hosted in crate::mips::unmade_ahead(MOST) {
+                 let _ = hosted.texture(crate::texevents::Maker::Drain);
+             }
++            copy_list_at_hand(host);
+             let spare = spare().take().unwrap_or_else(|| host.mips_recording());
+             let mut at = open();
++            let held = Instant::now();
+             let ops = if DRAINING.load(Acquire) { Vec::new() } else { crate::mips::take_ahead(enough, MOST) };
+             if ops.is_empty() {
+                 drop(at);
+@@ -377,17 +406,22 @@ fn run() {
+             let _zone = larp_tracy::zone!("mips: copies recorded ahead", "{}", ops.len());
+             let began = Instant::now();
+             COUNTS[AHEAD].fetch_add(ops.len() as u64, Relaxed);
+-            let ops = send_early(host, ops, |t| at.as_ref().is_some_and(|r| r.index_of(t)));
++            COUNTS[TAKE_MOST].fetch_max(held.elapsed().as_micros() as u64, Relaxed);
++            let sending = Instant::now();
++            let ops = send_early(host, ops, |t| at.as_ref().is_some_and(|r| r.bars(t)));
++            COUNTS[SEND_MOST].fetch_max(sending.elapsed().as_micros() as u64, Relaxed);
++            let recording = Instant::now();
+             if ops.is_empty() {
+                 drop(at);
+                 *self::spare() = Some(spare);
+-            } else if let Some(recording) = at.as_mut() {
+-                recording.append(ops);
++            } else if let Some(open) = at.as_mut() {
++                open.append(ops);
+                 drop(at);
+                 *self::spare() = Some(spare);
+             } else {
+                 at.insert(spare).append(ops);
+             }
++            COUNTS[RECORD_MOST].fetch_max(recording.elapsed().as_micros() as u64, Relaxed);
+             COUNTS[AHEAD_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+         }
+     }
+@@ -433,8 +467,13 @@ const SHOWN: usize = 11;
+ const WAITS: usize = 12;
+ /// Uploads the drains' lists made instead, in KiB.
+ const DRAWN_KB: usize = 13;
++/// The longest the thread held the drains up in taking a chunk, sending its
++/// uploads and recording the rest, in microseconds.
++const TAKE_MOST: usize = 14;
++const SEND_MOST: usize = 15;
++const RECORD_MOST: usize = 16;
+ /// Since the last report ([`report`]).
+-static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
++static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+ 
+ /// Every five seconds with a drain: what was recorded ahead and what by the
+ /// drains, and the drains' time.
+@@ -447,7 +486,7 @@ fn report() {
+         }
+         *last = Some(Instant::now());
+     }
+-    let [drains, ahead, ahead_us, inline, us, most, wait, again, sent, sent_kb, sends, shown, waits, drawn_kb] =
++    let [drains, ahead, ahead_us, inline, us, most, wait, again, sent, sent_kb, sends, shown, waits, drawn_kb, take_us, send_us, record_us] =
+         std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+     tracing::info!(
+         drains,
+@@ -464,6 +503,9 @@ fn report() {
+         shown,
+         waits,
+         list_mb = drawn_kb >> 10,
++        take_us,
++        send_us,
++        record_us,
+         "mip handles: copies recorded ahead and by the drains"
+     );
+ }
+@@ -476,9 +518,10 @@ fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers:
+ }
+ 
+ impl Recording {
+-    /// Whether the texture of key `t` ([`key`]) is on the list.
+-    fn index_of(&self, t: usize) -> bool {
+-        self.seen.iter().any(|s| key(&s.hosted) == t)
++    /// Whether the texture of key `t` ([`key`]) is on the list in a way
++    /// that keeps a later upload into it behind the list ([`Seen::bars`]).
++    fn bars(&self, t: usize) -> bool {
++        self.seen.iter().any(|s| s.bars && key(&s.hosted) == t)
+     }
+ 
+     /// The place of `hosted` in `seen`, entered if new (its texture made if
+@@ -494,7 +537,7 @@ impl Recording {
+                 let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+                 let ready = hosted.ready();
+                 let state = if ready { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+-                Some(Seen { hosted: hosted.clone(), texture, state, ready })
++                Some(Seen { hosted: hosted.clone(), texture, state, ready, bars: false })
+             },
+         )
+     }
+@@ -522,11 +565,15 @@ impl Recording {
+                 }
+                 Op::Copy { from, into, .. } => {
+                     if let (Some(from), Some(into)) = (self.find(from), self.find(into)) {
++                        self.seen[from].bars = true;
++                        self.seen[into].bars = true;
+                         resolved.push(Resolved::Copy { op, from, into });
+                     }
+                 }
+                 Op::Shows { hosted, .. } => {
+-                    let _ = self.find(hosted);
++                    if let Some(i) = self.find(hosted) {
++                        self.seen[i].bars = true;
++                    }
+                 }
+             }
+         }
+@@ -684,19 +731,11 @@ impl Host {
+             (at.take(), crate::mips::take())
+         };
+         let waited = began.elapsed();
+-        // What the copy queue has not been given yet and this drain does not
+-        // show goes there too, if it is worth a send.
++        // What the copy queue has not been given yet goes there too, if it is
++        // worth a send: it starts at once, while the graphics queue still
++        // has the work sent before this submission.
+         let ops = if on() && ops.iter().map(crate::mips::upload_bytes).sum::<u64>() >= LEAST_BYTES {
+-            let mut named = FastSet::default();
+-            for op in &ops {
+-                match op {
+-                    Op::Upload { .. } => {}
+-                    Op::GpuUpload { into, .. } => named.extend([key(into)]),
+-                    Op::Copy { from, into, .. } => named.extend([key(from), key(into)]),
+-                    Op::Shows { hosted, .. } => named.extend([key(hosted)]),
+-                }
+-            }
+-            send_early(self, ops, |t| named.contains(&t) || recorded.as_ref().is_some_and(|r| r.index_of(t)))
++            send_early(self, ops, |t| recorded.as_ref().is_some_and(|r| r.bars(t)))
+         } else {
+             ops
+         };

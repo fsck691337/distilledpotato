@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Joel Howard <joel@eth0.ws>
+Date: Tue, 15 Dec 2026 20:45:36 +1000
+Subject: [PATCH 20/28] fix(linux): default DXVK_NVAPI_DRS_SETTINGS shader heap
+ under Wine/Proton
+
+On Windows, `crates/larp-gpu/src/nvprofile.rs` raises NVIDIA's shader heap
+setting (`0x001ABC0F`) via NVAPI DRS. Under Wine/Proton that database is
+unavailable, leaving NVIDIA adapters on the smaller default heap.
+
+Wire `DXVK_NVAPI_DRS_SETTINGS=0x1ABC0F=0x80000000` (2 GiB shader heap) as
+a default in both `linux/run.sh` and the native Linux launcher
+(`LaunchContext::resolve`):
+- Set `0x1ABC0F=0x80000000` when `DXVK_NVAPI_DRS_SETTINGS` is unset.
+- Append `,0x1ABC0F=0x80000000` when unrelated DRS entries are present.
+- Preserve any user-specified `0x1ABC0F` / `1752079` value unchanged.
+- Honor an explicit empty opt-out (`DXVK_NVAPI_DRS_SETTINGS=`).
+
+Attribution: Linux dxvk-nvapi DRS shader-heap workaround from
+Headache3318/larp, documented in
+https://github.com/larpcity/larp/issues/4906 (@eedori).
+---
+ .../src-tauri/src/platform/linux/runner.rs    | 41 ++++++++++++++++++-
+ launcher/src-tauri/src/process/tests_linux.rs | 23 ++++++++++-
+ linux/run.sh                                  | 24 +++++++++++
+ linux/tests/launcher.sh                       | 21 +++++++++-
+ 4 files changed, 106 insertions(+), 3 deletions(-)
+
+diff --git a/launcher/src-tauri/src/platform/linux/runner.rs b/launcher/src-tauri/src/platform/linux/runner.rs
+index 3b3f120..88d1347 100644
+--- a/launcher/src-tauri/src/platform/linux/runner.rs
++++ b/launcher/src-tauri/src/platform/linux/runner.rs
+@@ -7,11 +7,45 @@ use crate::{
+ use anyhow::{Context, Result, ensure};
+ use serde::{Deserialize, Serialize};
+ use std::{
+-    ffi::OsStr,
++    ffi::{OsStr, OsString},
+     path::{Path, PathBuf},
+     process::Command,
+ };
+ 
++const NVIDIA_SHADER_HEAP_DRS_KEY: u32 = 0x001A_BC0F;
++const NVIDIA_SHADER_HEAP_DRS_ENTRY: &str = "0x1ABC0F=0x80000000";
++
++/// Returns an updated `DXVK_NVAPI_DRS_SETTINGS` value that ensures NVIDIA's
++/// 2 GiB shader heap setting (`0x1ABC0F=0x80000000`) is present under
++/// Wine/Proton, or `None` when the existing environment value should be kept
++/// unchanged (explicit empty opt-out, or user already configured `0x1ABC0F`).
++pub(crate) fn merge_nvidia_shader_heap_drs(existing: Option<&OsStr>) -> Option<OsString> {
++    let Some(raw) = existing else {
++        return Some(OsString::from(NVIDIA_SHADER_HEAP_DRS_ENTRY));
++    };
++    if raw.is_empty() {
++        return None;
++    }
++    let text = raw.to_string_lossy();
++    let already_set = text.split(',').any(|entry| {
++        let key = entry.split('=').next().unwrap_or("").trim();
++        let parsed = key
++            .strip_prefix("0x")
++            .or_else(|| key.strip_prefix("0X"))
++            .map_or_else(|| key.parse::<u32>(), |hex| u32::from_str_radix(hex, 16));
++        parsed.ok() == Some(NVIDIA_SHADER_HEAP_DRS_KEY)
++    });
++    if already_set {
++        return None;
++    }
++    let mut merged = OsString::from(text.trim_end_matches(','));
++    if !merged.is_empty() {
++        merged.push(",");
++    }
++    merged.push(NVIDIA_SHADER_HEAP_DRS_ENTRY);
++    Some(merged)
++}
++
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+ #[serde(rename_all = "lowercase")]
+ pub(crate) enum Runner {
+@@ -188,6 +222,11 @@ impl LaunchContext {
+             .insert("LARP_LINUX_CACHE".into(), c.paths.cache_dir.clone().into());
+         env.0
+             .insert("LARP_SHADER_REPLACE".into(), install.shaders.clone().into());
++        if let Some(drs) = merge_nvidia_shader_heap_drs(
++            env.0.get(OsStr::new("DXVK_NVAPI_DRS_SETTINGS")).map(AsRef::as_ref),
++        ) {
++            env.0.insert("DXVK_NVAPI_DRS_SETTINGS".into(), drs);
++        }
+         Ok(Self { env, install, game })
+     }
+     pub(crate) fn command(&self, kind: Kind) -> Command {
+diff --git a/launcher/src-tauri/src/process/tests_linux.rs b/launcher/src-tauri/src/process/tests_linux.rs
+index d557d3a..f570d2c 100644
+--- a/launcher/src-tauri/src/process/tests_linux.rs
++++ b/launcher/src-tauri/src/process/tests_linux.rs
+@@ -53,7 +53,7 @@ fn fake_package(command: &mut Command, root: &Path) {
+     ] {
+         fs::write(&runner,r#"#!/bin/bash
+ printf '%s\n' "$@" > "$RECORD"
+-printf '%s\n' "$PWD" "$WINEPREFIX" "$LARP_FSR_PATH" "$LARP_FRAME_RATE" "$LARP_UPSCALER_SCALE" "$LARP_FRAME_GENERATION" "$VKD3D_CONFIG" "$LARP_PIPELINE_WORKERS" "$LARP_GAME_DIR" > "$RECORD.env"
++printf '%s\n' "$PWD" "$WINEPREFIX" "$LARP_FSR_PATH" "$LARP_FRAME_RATE" "$LARP_UPSCALER_SCALE" "$LARP_FRAME_GENERATION" "$VKD3D_CONFIG" "$LARP_PIPELINE_WORKERS" "$LARP_GAME_DIR" "${DXVK_NVAPI_DRS_SETTINGS:-}" > "$RECORD.env"
+ if [[ $2 == prepare-shaders && -f $RECORD.legacy ]]; then echo "unrecognized subcommand 'prepare-shaders'" >&2; exit 2; fi
+ echo 'prepared 2/2 shaders (2 cached, 0 newly translated, 3 pipelines, 0 skipped)'
+ "#).unwrap();
+@@ -76,6 +76,7 @@ echo 'prepared 2/2 shaders (2 cached, 0 newly translated, 3 pipelines, 0 skipped
+         .env("LARP_FSR_PATH", "/run/media/test/fsr")
+         .env("VKD3D_CONFIG", "custom")
+         .env("VODKA_RUNNER", "proton")
++        .env_remove("DXVK_NVAPI_DRS_SETTINGS")
+         .env_remove("VODKA_DEV_ROOT");
+ }
+ 
+@@ -210,12 +211,32 @@ fn native_argv_environment_checks_and_fallback() {
+                     ]
+                 );
+                 assert_eq!(lines[8], mapped(&c.paths.game_dir));
++                assert_eq!(lines[9], "0x1ABC0F=0x80000000");
+             }
+         }
+         assert!(!root.join("hook-ran").exists());
+     });
+ }
+ 
++#[test]
++fn nvidia_shader_heap_drs_defaults_merges_and_respects_overrides() {
++    use std::ffi::{OsStr, OsString};
++    let merge = |v: Option<&str>| platform::merge_nvidia_shader_heap_drs(v.map(OsStr::new));
++    assert_eq!(merge(None), Some(OsString::from("0x1ABC0F=0x80000000")));
++    assert_eq!(merge(Some("")), None);
++    assert_eq!(
++        merge(Some("ngx_dlss_sr_override=on")),
++        Some(OsString::from("ngx_dlss_sr_override=on,0x1ABC0F=0x80000000"))
++    );
++    assert_eq!(
++        merge(Some("ngx_dlss_sr_override=on,")),
++        Some(OsString::from("ngx_dlss_sr_override=on,0x1ABC0F=0x80000000"))
++    );
++    assert_eq!(merge(Some("0x1ABC0F=0x40000000")), None);
++    assert_eq!(merge(Some("ngx_dlss_sr_override=on, 0x001abc0f=0x40000000")), None);
++    assert_eq!(merge(Some("1752079=0x40000000")), None);
++}
++
+ #[test]
+ fn migration_is_explicit_once_and_preserves_the_source() {
+     isolated(fake_package, |root| {
+diff --git a/linux/run.sh b/linux/run.sh
+index 3d029a5..49991d5 100755
+--- a/linux/run.sh
++++ b/linux/run.sh
+@@ -128,6 +128,29 @@ for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_DLSS_INT8_DIR LARP_STREAMLINE_DIR L
+     export "$key=$mapped"
+ done
+ export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
++# Under Wine/Proton, NVAPI's DRS settings database is unavailable, so VODKA's
++# Windows nvprofile pass cannot raise the NVIDIA shader heap (0x001ABC0F).
++# Pass it via dxvk-nvapi unless the user explicitly opted out (empty) or
++# supplied their own 0x1ABC0F value. Harmless on non-NVIDIA adapters.
++if [[ ! -v DXVK_NVAPI_DRS_SETTINGS ]]; then
++    export DXVK_NVAPI_DRS_SETTINGS='0x1ABC0F=0x80000000'
++elif [[ -n $DXVK_NVAPI_DRS_SETTINGS ]]; then
++    has_shader_heap_drs=0
++    IFS=, read -r -a drs_entries <<< "$DXVK_NVAPI_DRS_SETTINGS"
++    for drs_entry in "${drs_entries[@]}"; do
++        drs_key=${drs_entry%%=*}
++        drs_key=${drs_key#"${drs_key%%[![:space:]]*}"}
++        drs_key=${drs_key%"${drs_key##*[![:space:]]}"}
++        if [[ ${drs_key,,} =~ ^0x0*1abc0f$ || $drs_key == 1752079 ]]; then
++            has_shader_heap_drs=1
++            break
++        fi
++    done
++    if ((!has_shader_heap_drs)); then
++        drs_trimmed=${DXVK_NVAPI_DRS_SETTINGS%,}
++        export DXVK_NVAPI_DRS_SETTINGS="${drs_trimmed:+$drs_trimmed,}0x1ABC0F=0x80000000"
++    fi
++fi
+ if [[ $runner == proton ]]; then
+     export STEAM_COMPAT_INSTALL_PATH=${STEAM_COMPAT_INSTALL_PATH:-$bin}
+     expose_paths "$bin" "$shaders" "$data" "$cache" "$WINEPREFIX" "${extra_paths[@]}"
+@@ -145,6 +168,7 @@ if ((print_env)); then
+     if [[ $runner == proton ]]; then printf 'PROTONPATH=%s\n' "$PROTONPATH"; fi
+     if [[ -n ${LARP_LOG_FILE:-} ]]; then printf 'LARP_LOG_FILE=%s\n' "$LARP_LOG_FILE"; fi
+     if [[ -n ${LARP_FSR_PATH:-} ]]; then printf 'LARP_FSR_PATH=%s\n' "$LARP_FSR_PATH"; fi
++    if [[ -n ${DXVK_NVAPI_DRS_SETTINGS:-} ]]; then printf 'DXVK_NVAPI_DRS_SETTINGS=%s\n' "$DXVK_NVAPI_DRS_SETTINGS"; fi
+     printf '%q ' "${cmd[@]}"
+     printf '\n'
+     exit 0
+diff --git a/linux/tests/launcher.sh b/linux/tests/launcher.sh
+index 3ca896a..8281881 100755
+--- a/linux/tests/launcher.sh
++++ b/linux/tests/launcher.sh
+@@ -44,6 +44,7 @@ printf '%s\n' "$PWD" "$WINEDLLOVERRIDES" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" \
+     "$LARP_SHADER_REPLACE" "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" "${PROTONPATH:-}" "$WINEPREFIX" > "$RECORD.env"
+ printf '%s\n' "${LARP_FSR_PATH:-}" "${LARP_DLSS_PATH:-}" "${LARP_MNK_BINDINGS:-}" > "$RECORD.paths"
+ printf '%s\n' "${LARP_LOG_FILE:-}" > "$RECORD.log-path"
++printf '%s\n' "${DXVK_NVAPI_DRS_SETTINGS:-}" > "$RECORD.drs"
+ exit "${STATUS:-0}"
+ STUB
+ cp "$scratch/bin/umu-run" "$scratch/bin/wine"
+@@ -52,7 +53,7 @@ export HOME="$scratch/home" PATH="$scratch/bin:/usr/bin:/bin" RECORD="$scratch/a
+ export PROTONPATH="$scratch/Proton" VODKA_RUNNER=proton WINEPREFIX="$scratch/prefix"
+ export LARP_LINUX_DATA="$scratch/saves" LARP_LINUX_CACHE="$scratch/cache"
+ export WINEDLLOVERRIDES='test=n' PRESSURE_VESSEL_FILESYSTEMS_RW='/existing'
+-unset CARGO_TARGET_DIR WINE LARP_GAME_EXE LARP_LOG_FILE
++unset CARGO_TARGET_DIR WINE LARP_GAME_EXE LARP_LOG_FILE DXVK_NVAPI_DRS_SETTINGS
+ cd -- "$scratch"
+ 
+ reject() {
+@@ -214,6 +215,24 @@ grep -Fq '/run/media/deck/My Logs' "$RECORD.env"
+ LARP_LOG_FILE='C:\logs\session.log' bash "$run" --config
+ grep -Fxq 'C:\logs\session.log' "$RECORD.log-path"
+ 
++# NVIDIA shader heap DRS default under Wine/Proton: set when unset, merged
++# with unrelated entries, preserved when user specifies 0x1ABC0F, and skipped
++# on an explicit empty opt-out.
++bash "$run" --config
++grep -Fxq '0x1ABC0F=0x80000000' "$RECORD.drs"
++bash "$run" --print-env --config > "$scratch/preview-drs"
++grep -Fxq 'DXVK_NVAPI_DRS_SETTINGS=0x1ABC0F=0x80000000' "$scratch/preview-drs"
++DXVK_NVAPI_DRS_SETTINGS='ngx_dlss_sr_override=on' bash "$run" --config
++grep -Fxq 'ngx_dlss_sr_override=on,0x1ABC0F=0x80000000' "$RECORD.drs"
++DXVK_NVAPI_DRS_SETTINGS='ngx_dlss_sr_override=on,' bash "$run" --config
++grep -Fxq 'ngx_dlss_sr_override=on,0x1ABC0F=0x80000000' "$RECORD.drs"
++DXVK_NVAPI_DRS_SETTINGS='0x001abc0f=0x40000000,ngx_dlss_sr_override=on' bash "$run" --config
++grep -Fxq '0x001abc0f=0x40000000,ngx_dlss_sr_override=on' "$RECORD.drs"
++DXVK_NVAPI_DRS_SETTINGS='1752079=1073741824' bash "$run" --config
++grep -Fxq '1752079=1073741824' "$RECORD.drs"
++DXVK_NVAPI_DRS_SETTINGS='' bash "$run" --config
++grep -Fxq '' "$RECORD.drs"
++
+ # A direct launch can use either runtime location. Prepare must see the same one.
+ fsr_loader=amd_fidelityfx_loader_dx12.dll
+ mkdir -p "$game_dir/bin/fsr" "$package/fsr"

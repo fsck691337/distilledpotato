@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 09/28] larp-gpu: the landing gate arms after the first load;
+ LARP_TEXHEAP_KEEP is runtime-only
+
+---
+ crates/larp-gpu/src/mips.rs              | 5 ++++-
+ crates/larp-gpu/src/pipeline/manifest.rs | 1 +
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index b0de8ac..4def8fa 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -723,6 +723,7 @@ const LAND_LONGEST: std::time::Duration = std::time::Duration::from_millis(50);
+ const LAND_CALM_FRAMES: u64 = 600;
+ const LAND_LOAD: u64 = 384 << 20;
+ static LAND_CALM: AtomicU64 = AtomicU64::new(0);
++static LAND_LOADED: AtomicU64 = AtomicU64::new(0);
+ 
+ /// A frame's allowance in bytes, or 0: the gate is off.
+ fn land_allowance() -> u64 {
+@@ -740,9 +741,11 @@ fn land_frame() {
+     if g.0 != frame {
+         *g = (frame, 0);
+         drop(g);
++        // Calm is counted from the first load on: the menu before it is calm too.
+         if UNLANDED_BYTES.load(Relaxed) >= LAND_LOAD {
++            LAND_LOADED.store(1, Relaxed);
+             LAND_CALM.store(0, Relaxed);
+-        } else {
++        } else if LAND_LOADED.load(Relaxed) != 0 {
+             LAND_CALM.fetch_add(1, Relaxed);
+         }
+         LAND_WOKE.notify_all();
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index ac75c59..4185a7a 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -123,6 +123,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_MIPS_LAND_MB",
+     "LARP_MIPS_CENSUS",
+     "LARP_WINE_NO_SPARSE",
++    "LARP_TEXHEAP_KEEP",
+     "LARP_RT_POSITIONS_MB",
+     "LARP_QUAD_PREWARM",
+     "LARP_QUAD_VARIANT_WAIT",

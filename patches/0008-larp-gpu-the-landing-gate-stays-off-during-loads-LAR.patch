@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 08/28] larp-gpu: the landing gate stays off during loads;
+ LARP_WINE_NO_SPARSE and LARP_RT_POSITIONS_MB are runtime-only
+
+---
+ crates/larp-gpu/src/mips.rs              | 18 +++++++++++++++---
+ crates/larp-gpu/src/pipeline/manifest.rs |  2 ++
+ 2 files changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 4e54daa..b0de8ac 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -716,7 +716,13 @@ static UNLANDED_BYTES: AtomicU64 = AtomicU64::new(0);
+ /// and the longest hold (microseconds).
+ static LAND_HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+ /// The longest a read is held.
+-const LAND_LONGEST: std::time::Duration = std::time::Duration::from_millis(120);
++const LAND_LONGEST: std::time::Duration = std::time::Duration::from_millis(50);
++/// The gate holds nothing while a load is on (the title does not take its
++/// reads ending late then): it is armed once this many frames in a row had
++/// less than [`LAND_LOAD`] bytes still to land, and disarmed by a frame with more.
++const LAND_CALM_FRAMES: u64 = 600;
++const LAND_LOAD: u64 = 384 << 20;
++static LAND_CALM: AtomicU64 = AtomicU64::new(0);
+ 
+ /// A frame's allowance in bytes, or 0: the gate is off.
+ fn land_allowance() -> u64 {
+@@ -734,6 +740,11 @@ fn land_frame() {
+     if g.0 != frame {
+         *g = (frame, 0);
+         drop(g);
++        if UNLANDED_BYTES.load(Relaxed) >= LAND_LOAD {
++            LAND_CALM.store(0, Relaxed);
++        } else {
++            LAND_CALM.fetch_add(1, Relaxed);
++        }
+         LAND_WOKE.notify_all();
+         if frame % 2048 == 0 {
+             let [held, at_limit, longest_us] = std::array::from_fn(|i| LAND_HELD[i].load(Relaxed));
+@@ -742,6 +753,7 @@ fn land_frame() {
+                 at_limit,
+                 longest_ms = longest_us / 1000,
+                 unlanded_mb = UNLANDED_BYTES.load(Relaxed) >> 20,
++                calm_frames = LAND_CALM.load(Relaxed),
+                 "mip landing gate: reads held for a later frame"
+             );
+         }
+@@ -756,7 +768,7 @@ pub fn admit(into: &Destination) {
+     let floor = land_allowance();
+     let Destination::Buffer(hold) = into else { return };
+     let len = hold.len as u64;
+-    if floor == 0 || len == 0 {
++    if floor == 0 || len == 0 || LAND_CALM.load(Relaxed) < LAND_CALM_FRAMES {
+         return;
+     }
+     let began = std::time::Instant::now();
+@@ -765,7 +777,7 @@ pub fn admit(into: &Destination) {
+     loop {
+         let allowance = floor.max(UNLANDED_BYTES.load(Relaxed) / 6);
+         let waited = began.elapsed();
+-        if g.1 == 0 || g.1 + len <= allowance || waited >= LAND_LONGEST {
++        if g.1 == 0 || g.1 + len <= allowance || waited >= LAND_LONGEST || LAND_CALM.load(Relaxed) < LAND_CALM_FRAMES {
+             g.1 += len;
+             if held {
+                 LAND_HELD[0].fetch_add(1, Relaxed);
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 4d0daa2..ac75c59 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -122,6 +122,8 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_KEPT_MIPS_MB",
+     "LARP_MIPS_LAND_MB",
+     "LARP_MIPS_CENSUS",
++    "LARP_WINE_NO_SPARSE",
++    "LARP_RT_POSITIONS_MB",
+     "LARP_QUAD_PREWARM",
+     "LARP_QUAD_VARIANT_WAIT",
+     "LARP_PIPELINE_WAIT_MS",

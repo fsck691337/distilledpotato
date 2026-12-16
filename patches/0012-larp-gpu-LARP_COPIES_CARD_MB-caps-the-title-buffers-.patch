@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 12/28] larp-gpu: LARP_COPIES_CARD_MB caps the title buffers'
+ copies kept on the card
+
+---
+ crates/larp-gpu/src/pipeline/manifest.rs |  1 +
+ crates/larp-gpu/src/shadow.rs            | 13 +++++++++++--
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 4185a7a..f1daabe 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -83,6 +83,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_TEXTURE_AT_CACHE",
+     "LARP_TEXHEAP_FAST_SEARCH",
+     "LARP_CARD_HEAP_MB",
++    "LARP_COPIES_CARD_MB",
+     "LARP_TEX_BLOCK_MB",
+     "LARP_RECORD_PRIORITY",
+     "LARP_TITLE_PRIORITY_MAX",
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 3194414..871ee42 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -276,6 +276,15 @@ const CARD_LEAST: u64 = 1 << 20;
+ /// counted: a copy shaders write takes its size twice).
+ const CARD_MOST: u64 = 1024 << 20;
+ 
++/// [`CARD_MOST`], or `LARP_COPIES_CARD_MB` where it is set: the copies past
++/// it stay in the PC's memory.
++fn card_most() -> u64 {
++    static MOST: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
++        std::env::var("LARP_COPIES_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(CARD_MOST, |mb| mb << 20)
++    });
++    *MOST
++}
++
+ /// Bytes alive of copies' card sides, and of their "before" twins.
+ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
+@@ -323,7 +332,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
+ /// and below 1 GiB (the compare counts in 32 bits), and the
+ /// host has what it takes (`Host::card_ready`).
+ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
+-    let (least, most) = (CARD_LEAST, CARD_MOST);
++    let (least, most) = (CARD_LEAST, card_most());
+     if size < least || size >= 1 << 30 {
+         return None;
+     }
+@@ -6166,7 +6175,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
+         }
+         window_mirror(start, len, true)
+     } else {
+-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
++        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_most() {
+             return false;
+         }
+         mirrored(start, len, true)

@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 06/28] larp-gpu: LARP_MIPS_LAND_MB paces the landing of
+ streamed mip reads by frame
+
+---
+ crates/larp-gpu/src/mips.rs              | 88 ++++++++++++++++++++++++
+ crates/larp-gpu/src/pipeline/manifest.rs |  1 +
+ crates/larp-hle/src/modules/dstorage.rs  |  3 +
+ 3 files changed, 92 insertions(+)
+
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 4d01a3f..afaa3ab 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -694,9 +694,95 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
+ 
+ /// What waits for the submission about to start, in order.
+ pub(crate) fn take() -> Vec<Op> {
++    land_frame();
+     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+ }
+ 
++// ---------------------------------------------------------------------------
++// The landing gate (`LARP_MIPS_LAND_MB=<n>`, off unless set).
++//
++// What a drain sends is all that has landed since the last one, so reads
++// that complete together make one frame's copies long. The gate holds a
++// storage worker before `landed`, so the ops are queued a frame's allowance
++// at a time; nothing queued is ever held back (the drain still takes all).
++// The title only sees the read end later.
++
++/// The frame of the gate's count, and the bytes admitted in it.
++static LAND: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
++static LAND_WOKE: Condvar = Condvar::new();
++/// Bytes of the transient buffers whose reads have not all landed.
++static UNLANDED_BYTES: AtomicU64 = AtomicU64::new(0);
++/// Since the start: reads the gate held, those it let go at its time limit,
++/// and the longest hold (microseconds).
++static LAND_HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++/// The longest a read is held.
++const LAND_LONGEST: std::time::Duration = std::time::Duration::from_millis(120);
++
++/// A frame's allowance in bytes, or 0: the gate is off.
++fn land_allowance() -> u64 {
++    static MB: OnceLock<u64> = OnceLock::new();
++    *MB.get_or_init(|| std::env::var("LARP_MIPS_LAND_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)) << 20
++}
++
++/// The first drain of a frame starts the gate's count again.
++fn land_frame() {
++    if land_allowance() == 0 {
++        return;
++    }
++    let frame = crate::frame::current();
++    let mut g = LAND.lock().unwrap_or_else(|e| e.into_inner());
++    if g.0 != frame {
++        *g = (frame, 0);
++        drop(g);
++        LAND_WOKE.notify_all();
++        if frame % 2048 == 0 {
++            let [held, at_limit, longest_us] = std::array::from_fn(|i| LAND_HELD[i].load(Relaxed));
++            tracing::info!(
++                held,
++                at_limit,
++                longest_ms = longest_us / 1000,
++                unlanded_mb = UNLANDED_BYTES.load(Relaxed) >> 20,
++                "mip landing gate: reads held for a later frame"
++            );
++        }
++    }
++}
++
++/// Holds the storage worker whose request into `into` has its bytes, until
++/// the frame's allowance has room for them (`larp_hle` dstorage, before
++/// [`landed`]). The allowance grows with what is still to land, so a load is
++/// not slowed to it; the first read of a frame always passes.
++pub fn admit(into: &Destination) {
++    let floor = land_allowance();
++    let Destination::Buffer(hold) = into else { return };
++    let len = hold.len as u64;
++    if floor == 0 || len == 0 {
++        return;
++    }
++    let began = std::time::Instant::now();
++    let mut held = false;
++    let mut g = LAND.lock().unwrap_or_else(|e| e.into_inner());
++    loop {
++        let allowance = floor.max(UNLANDED_BYTES.load(Relaxed) / 6);
++        let waited = began.elapsed();
++        if g.1 == 0 || g.1 + len <= allowance || waited >= LAND_LONGEST {
++            g.1 += len;
++            if held {
++                LAND_HELD[0].fetch_add(1, Relaxed);
++                LAND_HELD[1].fetch_add(u64::from(waited >= LAND_LONGEST), Relaxed);
++                LAND_HELD[2].fetch_max(waited.as_micros() as u64, Relaxed);
++            }
++            return;
++        }
++        held = true;
++        let _zone = larp_tracy::zone!("mips: a read held at the landing gate");
++        g = LAND_WOKE
++            .wait_timeout(g, (LAND_LONGEST - waited).min(std::time::Duration::from_millis(8)))
++            .unwrap_or_else(|e| e.into_inner())
++            .0;
++    }
++}
++
+ /// The record of `handle`, or the premise its use breaks: not of a
+ /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
+ fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
+@@ -1006,6 +1092,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+             }
+         };
+         let at = memory.at;
++        UNLANDED_BYTES.fetch_add(memory.len as u64, Relaxed);
+         m.buffers.insert(
+             at as usize,
+             Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
+@@ -1269,6 +1356,7 @@ pub fn landed(into: Destination, ok: bool) {
+         }
+         let mut b = m.buffers.remove(&start)?;
+         BUFFERS.fetch_sub(1, Relaxed);
++        let _ = UNLANDED_BYTES.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(size as u64)));
+         let handle = b.handle;
+         if b.failed {
+             premise(UNLANDED, || format!("a read into handle {handle:#x}'s buffer failed: its levels are not uploaded"));
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 63c0032..f44b218 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -120,6 +120,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_KEEP_DRAWN_PIPELINES",
+     "LARP_KEEP_WORLD_LOAD",
+     "LARP_KEPT_MIPS_MB",
++    "LARP_MIPS_LAND_MB",
+     "LARP_QUAD_PREWARM",
+     "LARP_QUAD_VARIANT_WAIT",
+     "LARP_PIPELINE_WAIT_MS",
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 83eb39d..7244c8f 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -830,6 +830,9 @@ fn work(scheduler: &'static Scheduler, burst: bool, leading: bool) {
+         // names a level whose copy is not queued. Its hold on the buffer's
+         // memory goes with it.
+         if let Some(into) = job.into.take() {
++            if result.is_ok() {
++                larp_gpu::mips::admit(&into);
++            }
+             larp_gpu::mips::landed(into, result.is_ok());
+         }
+         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));

@@ -1,0 +1,394 @@
+#!/bin/sh
+# VODKA (skuza-oss/vodka): a tag plus our series, cross-built in RAM and upgraded side by side.
+#   vodka-update setup             once: the pinned Rust, cargo-xwin, and Microsoft's CRT and SDK for cargo-xwin, into the keep folder
+#   vodka-update rust [version]    download and verify a Rust toolchain into the keep folder (default: the one the clone pins)
+#   vodka-update check             fetch upstream; show the installed build, the newest tag, the commits between and the series' PRs
+#   vodka-update prs [days]        open PRs updated in the last [days] (default 2), Radeon-only ones hidden; * marks the series
+#   vodka-update pr <n>            fetch PR n, list its files (build-time ones flagged) and test it on the newest tag with the series
+#   vodka-update fetch [ref]       export ref (default: the newest tag) with the series applied, to RAM (/tmp/vodka-build-<uid>/src-<sha8>)
+#   vodka-update build <sha8>      build that source in RAM (no network, home hidden), then copy it to ~/Games/Vodka.next
+#   vodka-update runtimes          DLSS, Streamline and SDL3 (the build's get-runtimes.ps1 pins)
+#   vodka-update try [args]        back up the saves, then start ~/Games/Vodka.next with vodka-run
+#   vodka-update swap              back up the saves, then Vodka -> Vodka.prev (the old .prev is deleted), Vodka.next -> Vodka
+#   vodka-update rollback          put Vodka.prev back (the newer build becomes Vodka.next again)
+# The series is the file series beside bin/, one item a line: "pr <n>", "branch <name>" (a branch of the clone) or "patch <file>".
+# Read what changed between fetch and build: the build runs the project's build scripts and the game runs its code.
+# The runtimes live in ~/Games/vodka-runtimes, outside the build folders, so a swap keeps them.
+# VODKA_CPU sets the code generation (default x86-64-v3, as upstream; a name from rustc --print target-cpus is faster on that CPU only).
+set -eu
+export GIT_COMMITTER_NAME=vodka-update GIT_COMMITTER_EMAIL=vodka-update@localhost   # git am needs one
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+UP="$ROOT/vodka" SERIES="${VODKA_SERIES:+$ROOT/${VODKA_SERIES#$ROOT/}}"; SERIES="${SERIES:-$ROOT/series}"
+GH_REPO=skuza-oss/vodka
+GAMES="$(readlink -f "$HOME/Games")"
+LIVE="$GAMES/Vodka" NEXT="$GAMES/Vodka.next" PREV="$GAMES/Vodka.prev"
+KEEP="$GAMES/vodka-builder-keep"
+TOOLS="$KEEP/tools" XWIN="$KEEP/xwin" CRATES="$KEEP/crates"
+RUNTIMES="$GAMES/vodka-runtimes"
+SAVES="$HOME/.local/share/vodka/data" BACKUPS="$HOME/.local/share/vodka-save-backups"
+CPU="${VODKA_CPU:-x86-64-v3}"
+# One codegen unit after the fat LTO upstream already sets: slower to build, a little faster to run.
+CGU="${VODKA_CGU:-1}"
+TARGET=x86_64-pc-windows-msvc
+# The Rust release key (static.rust-lang.org/rust-key.gpg.ascii) and the shader compiler linux/README.md names.
+RUST_KEY=108F66205EAEB0AAA8DD5E1C85AB96E6FA1BE5FE
+D3DC_SHA=3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914
+# Builds run from RAM: source, crates, Cargo's output. Only the finished build and its log reach the disk.
+RAM="/tmp/vodka-build-$(id -u)"
+
+die() { echo "vodka-update: $*" >&2; exit 1; }
+ram_ready() {
+    mkdir -p -m 700 "$RAM"
+    [ -O "$RAM" ] && [ ! -L "$RAM" ] || die "$RAM is not a folder of mine"
+    [ "$(stat -f -c %T "$RAM")" = tmpfs ] || die "$RAM is not in RAM (tmpfs): not building on a disk"
+}
+channel() { sed -n 's/^channel = "\([^"]*\)".*/\1/p' "$1"; }
+newest_tag() { git -C "$UP" tag --list 'v*' --sort=-version:refname | head -n 1; }
+installed() { sed -n 1p "$1/SOURCE_COMMIT" 2>/dev/null || echo unknown; }
+running() { pgrep -f 'vodka\.exe' >/dev/null 2>&1; }
+series_items() { [ -f "${1:-$SERIES}" ] && grep -v '^[[:space:]]*\(#\|$\)' "${1:-$SERIES}" || true; }
+
+# A PR's head, kept as refs/pr/<n> in the clone; a PR taken down upstream keeps its last copy here.
+fetch_pr() {
+    GIT_TERMINAL_PROMPT=0 git -C "$UP" fetch --quiet origin "+refs/pull/$1/head:refs/pr/$1" 2>/dev/null && return 0
+    git -C "$UP" rev-parse -q --verify "refs/pr/$1^{commit}" >/dev/null || { echo "PR $1: not on GitHub and no copy here" >&2; return 1; }
+    echo "PR $1: not fetched, using the copy here ($(git -C "$UP" rev-parse --short=12 "refs/pr/$1"))" >&2
+}
+# Applies a series file to the clone in $1; prints one line per item. Only the commits a PR or branch has beyond upstream
+# main are taken, so a PR made on a newer main brings no unrelated upstream commits.
+apply_series() {   # $1: the RAM clone, $2: the series file
+    series_items "$2" > "$1.items"
+    while read -r kind what rest; do
+        case $kind in
+        pr) case $what in
+            *@*) ref="${what#*@}"; what="${what%@*}"   # pr <n>@<sha>: that commit of the PR, not fetched
+                git -C "$UP" rev-parse -q --verify "$ref^{commit}" >/dev/null || { echo "pr $what: $ref is not in $UP" >&2; return 1; } ;;
+            *) fetch_pr "$what" || return 1; ref="refs/pr/$what" ;;
+            esac ;;
+        branch) ref="refs/heads/$what"
+            git -C "$UP" rev-parse -q --verify "$ref^{commit}" >/dev/null || { echo "branch $what: not in $UP" >&2; return 1; } ;;
+        patch) git -C "$1" am --quiet --3way "$ROOT/$what" || { git -C "$1" am --abort; echo "patch $what: does not apply" >&2; return 1; }
+            echo "patch $what $(sha256sum "$ROOT/$what" | cut -c1-12)"; continue ;;
+        *) echo "series: unknown item \"$kind $what\"" >&2; return 1 ;;
+        esac
+        list="$(git -C "$UP" rev-list --reverse --no-merges "$ref" ^refs/remotes/origin/main)"
+        if [ -z "$list" ]; then echo "$kind $what: nothing beyond upstream main (merged?), skipped" >&2; continue; fi
+        # shellcheck disable=SC2086
+        git -C "$1" cherry-pick --quiet -x --empty=drop $list >/dev/null 2>"$1.err" || {
+            git -C "$1" diff --name-only --diff-filter=U | sed 's/^/  conflict: /' >&2
+            git -C "$1" cherry-pick --abort 2>/dev/null || true
+            echo "$kind $what: does not apply on top of what came before it" >&2; return 1; }
+        echo "$kind $what $(git -C "$UP" rev-parse --short=12 "$ref") ($(echo "$list" | wc -l) commits)"
+    done < "$1.items"
+}
+# A clone of the upstream clone in RAM (its objects shared, nothing copied), at $2 with the series in $3 applied.
+ram_clone() {   # $1: the clone made, $2: base commit, $3: series file, $4: file for the applied list
+    rm -rf "$1"
+    git clone --quiet --shared --no-checkout "$UP" "$1"
+    git -C "$1" -c advice.detachedHead=false checkout --quiet "$2"
+    apply_series "$1" "$3" > "$4"
+}
+# Cargo.lock's crates.io crates: kept in $CRATES, each checked by the SHA-256 the lock gives. One that is not there yet
+# is the only thing downloaded; cargo then runs without network and reads only these ($2, through $3's config.toml).
+pin_crates() {   # $1: Cargo.lock, $2: the crates folder made, $3: the cargo home made, $4: a label
+    mkdir -p "$2" "$3"
+    awk 'function out() { if (src ~ /^registry\+/) print name, ver, sum; else if (src != "") print "BAD", name, src; name = ver = sum = src = "" }
+         /^\[\[package\]\]/ { out(); next }
+         /^name = /     { gsub(/"/, ""); name = $3 }
+         /^version = /  { gsub(/"/, ""); ver = $3 }
+         /^source = /   { gsub(/"/, ""); src = $3 }
+         /^checksum = / { gsub(/"/, ""); sum = $3 }
+         END { out() }' "$1" > "$2.list"
+    while read -r cn cv cs; do
+        [ "$cn" != BAD ] || { echo "$4: Cargo.lock's $cv comes from $cs, not crates.io"; return 1; }
+        echo "$cn-$cv $cs" | grep -Eq '^[A-Za-z0-9_.+-]+ [0-9a-f]{64}$' || { echo "$4: Cargo.lock's $cn $cv has no usable name or checksum"; return 1; }
+        cf="$CRATES/$cn-$cv.crate"
+        if [ "$(sha256sum "$cf" 2>/dev/null | cut -c1-64)" != "$cs" ]; then
+            mkdir -p "$CRATES"; rm -f "$cf.part"
+            for have in "$HOME"/.cargo/registry/cache/*/"$cn-$cv.crate"; do [ -f "$have" ] && cp "$have" "$cf.part" && break; done
+            if [ "$(sha256sum "$cf.part" 2>/dev/null | cut -c1-64)" != "$cs" ]; then
+                echo "$4: downloading the $cn $cv crate from crates.io"
+                curl -fsSL --proto '=https' --max-filesize 100000000 -o "$cf.part" "https://static.crates.io/crates/$cn/$cn-$cv.crate" || { rm -f "$cf.part"; return 1; }
+            fi
+            [ "$(sha256sum "$cf.part" | cut -c1-64)" = "$cs" ] || { rm -f "$cf.part"; echo "$4: the $cn $cv crate is not the one Cargo.lock pins"; return 1; }
+            mv "$cf.part" "$cf"
+        fi
+        tar -xzf "$cf" -C "$2" || return 1
+        printf '{"files":{},"package":"%s"}' "$cs" > "$2/$cn-$cv/.cargo-checksum.json" || return 1
+    done < "$2.list"
+    printf '[source.crates-io]\nreplace-with = "pinned"\n\n[source.pinned]\ndirectory = "%s"\n' "$2" > "$3/config.toml"
+}
+# The sandbox every build step runs in: the system read-only, home, /opt and the game hidden, $KEEP read-only.
+sandbox() {   # then: extra bwrap arguments and the command
+    bwrap --unshare-ipc --unshare-pid --unshare-uts --new-session --die-with-parent \
+        --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run \
+        --tmpfs /home --tmpfs /root --tmpfs /mnt --tmpfs /media --tmpfs /srv --tmpfs /var --tmpfs /opt \
+        --ro-bind "$KEEP" "$KEEP" --dir /home/builder --clearenv \
+        --setenv HOME /home/builder --setenv USER builder --setenv LANG C.UTF-8 "$@"
+}
+
+case "${1:-}" in
+rust)
+    CH="${2:-$(channel "$UP/rust-toolchain.toml")}"
+    R="$KEEP/rust-$CH"
+    [ -x "$R/bin/cargo" ] && { echo "Rust $CH is already in $R"; exit 0; }
+    ram_ready
+    D="$RAM/rust-$CH.dl"; rm -rf "$D"; mkdir -p "$D/gpg"; chmod 700 "$D/gpg"
+    for f in "rust-$CH-x86_64-unknown-linux-gnu" "rust-std-$CH-$TARGET"; do
+        curl -fsSL --proto '=https' -o "$D/$f.tar.xz" "https://static.rust-lang.org/dist/$f.tar.xz"
+        curl -fsSL --proto '=https' -o "$D/$f.tar.xz.asc" "https://static.rust-lang.org/dist/$f.tar.xz.asc"
+    done
+    curl -fsSL --proto '=https' -o "$D/rust-key.asc" https://static.rust-lang.org/rust-key.gpg.ascii
+    GNUPGHOME="$D/gpg" gpg --quiet --import "$D/rust-key.asc" 2>/dev/null
+    for f in "$D"/*.tar.xz; do
+        GNUPGHOME="$D/gpg" gpg --status-fd 1 --verify "$f.asc" "$f" 2>/dev/null |
+            awk -v k="$RUST_KEY" '$2 == "VALIDSIG" && ($3 == k || $NF == k) { ok = 1 } END { exit !ok }' ||
+            { rm -rf "$D"; die "$(basename "$f") is not signed by the Rust release key $RUST_KEY"; }
+        tar -xJf "$f" -C "$D"
+    done
+    sh "$D/rust-$CH-x86_64-unknown-linux-gnu/install.sh" --prefix="$R" --disable-ldconfig \
+        --without=rust-docs,rust-docs-json-preview >/dev/null || { rm -rf "$R" "$D"; die "Rust $CH did not install"; }
+    sh "$D/rust-std-$CH-$TARGET/install.sh" --prefix="$R" --disable-ldconfig >/dev/null || { rm -rf "$R" "$D"; die "Rust $CH's $TARGET library did not install"; }
+    rm -rf "$D"
+    echo "Rust $CH (signature checked) is in $R: $("$R/bin/rustc" --version)"
+    ;;
+setup)
+    for t in clang-cl llvm-lib lld-link dxc bwrap git curl gpg unzip; do command -v "$t" >/dev/null || die "$t is missing"; done
+    CH="$(channel "$UP/rust-toolchain.toml")"
+    [ -x "$KEEP/rust-$CH/bin/cargo" ] || "$0" rust "$CH"
+    ram_ready
+    if [ ! -x "$TOOLS/bin/cargo-xwin" ]; then
+        echo "building cargo-xwin from crates.io (its own Cargo.lock) into $TOOLS"
+        CARGO_HOME="$RAM/cxw-cargo-home" CARGO_TARGET_DIR="$RAM/cxw-target" PATH="$KEEP/rust-$CH/bin:/usr/bin:/bin" \
+            cargo install --locked cargo-xwin --root "$TOOLS"
+        rm -rf "$RAM/cxw-cargo-home" "$RAM/cxw-target"
+    fi
+    echo "cargo-xwin: $("$TOOLS/bin/cargo-xwin" --version)"
+    # Microsoft's CRT and Windows SDK: cargo-xwin downloads them on its first build, which accepts Microsoft's license
+    # terms for them. A one-line crate is built once, with network, to fill $XWIN; builds after it run offline.
+    if [ -z "$(ls -A "$XWIN" 2>/dev/null)" ]; then
+        H="$RAM/xwin-hello"; rm -rf "$H"; mkdir -p "$H/src" "$XWIN"
+        printf '[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2021"\n' > "$H/Cargo.toml"
+        printf 'fn main() { println!("hello"); }\n' > "$H/src/main.rs"
+        sandbox --bind "$XWIN" "$XWIN" --bind "$H" "$H" --chdir "$H" \
+            --setenv PATH "$KEEP/rust-$CH/bin:$TOOLS/bin:/usr/bin:/bin" --setenv XWIN_CACHE_DIR "$XWIN" \
+            --setenv CARGO_HOME "$H/cargo-home" --ro-bind "$(dirname "$(readlink -f /etc/resolv.conf)")" "$(dirname "$(readlink -f /etc/resolv.conf)")" \
+            cargo xwin build --release --target "$TARGET"
+        [ -f "$H/target/$TARGET/release/hello.exe" ] || die "cargo-xwin did not build the test crate"
+        rm -rf "$H"
+    fi
+    echo "Microsoft's CRT and SDK for cargo-xwin: $XWIN ($(du -sh "$XWIN" | cut -f1))"
+    ;;
+check)
+    GIT_TERMINAL_PROMPT=0 git -C "$UP" fetch --quiet --prune --tags origin
+    HAVE="$(installed "$LIVE")" NEW="$(newest_tag)"
+    echo "installed: $(sed -n 's/^base: //p' "$LIVE/SOURCE.txt" 2>/dev/null || echo none) ($HAVE)"
+    echo "newest tag: $NEW ($(git -C "$UP" log -1 --format='%h, %ci' "$NEW^{commit}"))"
+    echo "upstream main: $(git -C "$UP" log -1 --format='%h, %ci' origin/main), $(git -C "$UP" rev-list --count "$NEW^{commit}..origin/main") commits past $NEW"
+    BASE="$(sed -n 's/^base-commit: //p' "$LIVE/SOURCE.txt" 2>/dev/null || true)"
+    if [ -n "$BASE" ]; then
+        echo "commits between: $(git -C "$UP" rev-list --count "$BASE..$NEW^{commit}")"
+        git -C "$UP" diff --shortstat "$BASE" "$NEW^{commit}"
+        git -C "$UP" log --format='  %h %s' "$BASE..$NEW^{commit}" | cut -c1-150
+    fi
+    series_items | while read -r kind what rest; do
+        [ "$kind" = pr ] || continue
+        printf '  series pr %s: %s\n' "$what" "$(gh pr view -R "$GH_REPO" "${what%@*}" --json state,title --jq '"\(.state), \(.title[:100])"' 2>/dev/null || echo 'not found (taken down?)')"
+    done
+    ;;
+prs)
+    SINCE="$(date -u -d "${2:-2} days ago" +%F)"
+    gh pr list -R "$GH_REPO" --state open --limit 500 --search "updated:>=$SINCE" \
+        --json number,title,author,updatedAt --jq '.[] | "\(.number)\t\(.updatedAt[:10])\t\(.author.login)\t\(.title)"' |
+        grep -viE 'radeon|\bamd\b|rdna|radv|larp-amd' |
+        while IFS="$(printf '\t')" read -r n d a t; do
+            m=' '; series_items | grep -qx "pr $n" && m='*'
+            printf '%s %5s %s %-18.18s %.110s\n' "$m" "$n" "$d" "$a" "$t"
+        done
+    ;;
+pr)
+    N="${2:-}"; echo "$N" | grep -Eq '^[0-9]+$' || die "usage: vodka-update pr <n>"
+    fetch_pr "$N" || exit 1
+    gh pr view -R "$GH_REPO" "$N" --json title,author,state,updatedAt,url \
+        --jq '"\(.title)\n\(.author.login), \(.state), updated \(.updatedAt[:10]), \(.url)"' 2>/dev/null || true
+    MB="$(git -C "$UP" merge-base "refs/pr/$N" origin/main)"
+    echo "commits beyond upstream main: $(git -C "$UP" rev-list --count --no-merges "refs/pr/$N" ^origin/main), based $(git -C "$UP" log -1 --format='%h, %cs' "$MB")"
+    git -C "$UP" diff --stat=150 "$MB" "refs/pr/$N" | tail -n 40
+    FLAG="$(git -C "$UP" diff --name-only "$MB" "refs/pr/$N" |
+        grep -E '(^|/)build\.rs$|(^|/)Cargo\.(toml|lock)$|^\.cargo/|\.ps1$|\.sh$|^\.github/|^launcher/' || true)"
+    [ -z "$FLAG" ] || { echo "runs or changes something at build or install time, read these first:"; echo "$FLAG" | sed 's/^/  /'; }
+    ram_ready
+    NEW="$(newest_tag)" T="$RAM/pr-$N"
+    { series_items; echo "pr $N"; } > "$T.series"
+    if ram_clone "$T" "$NEW^{commit}" "$T.series" "$T.applied" 2>"$T.why"; then
+        echo "applies on $NEW with the series: add \"pr $N\" to $SERIES to build it"
+    else
+        echo "does not apply on $NEW with the series:"; sed 's/^/  /' "$T.why"
+    fi
+    rm -rf "$T" "$T".*
+    ;;
+fetch)
+    GIT_TERMINAL_PROMPT=0 git -C "$UP" fetch --quiet --prune --tags origin
+    REF="${2:-$(newest_tag)}"
+    BASE="$(git -C "$UP" rev-parse "$REF^{commit}")"
+    ram_ready
+    G="$RAM/clone-$$"
+    ram_clone "$G" "$BASE" "$SERIES" "$G.applied" || { rm -rf "$G" "$G".*; die "the series does not apply on $REF: nothing exported"; }
+    FULL="$(git -C "$G" rev-parse HEAD)" SHA="$(git -C "$G" rev-parse --short=8 HEAD)"
+    SRC="$RAM/src-$SHA"
+    [ -e "$SRC" ] && { rm -rf "$G" "$G".*; die "$SRC is already there"; }
+    mkdir "$SRC"
+    git -C "$G" archive HEAD | tar -x -C "$SRC"
+    printf '%s\n' "$FULL" > "$SRC/SOURCE_COMMIT"
+    { echo "base: $REF"; echo "base-commit: $BASE"; echo "commit: $FULL"; echo "exported: $(date +%F)"
+      echo "series:"; sed 's/^/  /' "$G.applied"; } > "$SRC/SOURCE.txt"
+    rm -rf "$G" "$G".*
+    cat "$SRC/SOURCE.txt"
+    echo "exported to $SRC (RAM: gone after a reboot)"
+    echo "read the changes, then: vodka-update build $SHA"
+    ;;
+build)
+    SHA="${2:-}"; SRC="$RAM/src-$SHA"
+    [ -n "$SHA" ] && [ -d "$SRC" ] || die "usage: vodka-update build <sha8> (after fetch: the source is in RAM and a reboot clears it)"
+    # VODKA_OUT=<folder in ~/Games> builds somewhere other than Vodka.next (an instrumented build beside the others).
+    # VODKA_FEATURES=<cargo features of larp> (e.g. tracy: a Tracy client, listening on 127.0.0.1 while a profiler connects).
+    DEST="${VODKA_OUT:+$GAMES/$VODKA_OUT}"; DEST="${DEST:-$NEXT}"
+    [ -e "$DEST" ] && die "$DEST is in the way: remove it or swap first"
+    ram_ready
+    CH="$(channel "$SRC/rust-toolchain.toml")" RUST="$KEEP/rust-$(channel "$SRC/rust-toolchain.toml")"
+    [ -x "$RUST/bin/cargo" ] || die "Rust $CH is not in $KEEP: run vodka-update rust $CH"
+    [ -x "$TOOLS/bin/cargo-xwin" ] && [ -n "$(ls -A "$XWIN" 2>/dev/null)" ] || die "cargo-xwin or its SDK is missing: run vodka-update setup"
+    # inside the sandbox the source is always at $RAM/src, so Cargo's output in $B/target keeps matching between builds
+    B="$RAM/b"; rm -rf "$B/crates" "$B/crates.list" "$B/cargo-home"; mkdir -p "$B/target"
+    pin_crates "$SRC/Cargo.lock" "$B/crates" "$B/cargo-home" vodka || die "the crates of $SHA are not the pinned ones"
+    # PGO through #1228's hooks: VODKA_PGO=generate counts (profraw written where LLVM_PROFILE_FILE says, flushed at
+    # the title's end); VODKA_PGO=<merged .profdata> builds with those counts.
+    PGO="${VODKA_PGO:-}" PGOFLAGS= PGONOTE=
+    case "$PGO" in
+        "") ;;
+        generate)
+            grep -q vodka_pgo_generate "$SRC/crates/larp-hle/src/modules/lifecycle.rs" || die "this source has no PGO flush hook (#1228)"
+            PGOFLAGS=" -C profile-generate=C:\\vodka-pgo --cfg vodka_pgo_generate" PGONOTE="generate" ;;
+        *)
+            [ -s "$PGO" ] || die "VODKA_PGO: no profile at $PGO"
+            cp "$PGO" "$B/vodka.profdata"
+            PGOFLAGS=" -C profile-use=$B/vodka.profdata" PGONOTE="use $(sha256sum "$PGO" | cut -c1-16) ($(basename "$PGO"))" ;;
+    esac
+    LOG="$B/build-$SHA${PGO:+-pgo}${VODKA_FEATURES:+-$VODKA_FEATURES}.log"
+    echo "building $SHA for $CPU${PGONOTE:+, PGO $PGONOTE} (log: $LOG)"
+    sandbox --unshare-net --bind "$XWIN" "$XWIN" --bind "$SRC" "$RAM/src" --bind "$B" "$B" --chdir "$RAM/src" \
+        --setenv PATH "$RUST/bin:$TOOLS/bin:/usr/bin:/bin" --setenv XWIN_CACHE_DIR "$XWIN" --setenv DXC /usr/bin/dxc \
+        --setenv CARGO_HOME "$B/cargo-home" --setenv CARGO_TARGET_DIR "$B/target" --setenv CARGO_NET_OFFLINE true \
+        --setenv RUSTFLAGS "-C target-cpu=$CPU --remap-path-prefix=$RAM/src=vodka$PGOFLAGS" --setenv VODKA_BUILD_ID "$SHA" \
+        --setenv CARGO_PROFILE_RELEASE_CODEGEN_UNITS "$CGU" \
+        cargo xwin build --locked --offline --release --target "$TARGET" -p larp ${VODKA_FEATURES:+--features "$VODKA_FEATURES"} > "$LOG" 2>&1 ||
+        { tail -n 30 "$LOG"; die "the build of $SHA stopped (log: $LOG)"; }
+    EXE="$B/target/$TARGET/release/vodka.exe"
+    [ -f "$EXE" ] && [ -d "$SRC/target/shader-replace" ] || die "the build left no vodka.exe or shaders"
+    # the portable ZIP's layout (scripts/build-release.ps1), without the launcher
+    O="$RAM/out"; rm -rf "$O"; mkdir -p "$O/linux" "$O/scripts" "$O/licenses"
+    cp "$EXE" "$O/"
+    cp -a "$SRC/target/shader-replace" "$O/shader-replace"
+    for f in linux/run.sh linux/setup.sh linux/common.sh linux/README.md LICENSE README.md CHANGELOG.md scripts/get-runtimes.ps1 SOURCE_COMMIT SOURCE.txt; do
+        cp "$SRC/$f" "$O/$f"
+    done
+    cp "$SRC/crates/larp-gpu/d3d12ma/LICENSE.txt" "$O/licenses/D3D12MA-LICENSE.txt"
+    cp "$SRC/crates/larp-gpu/d3d12ma/NOTICES.txt" "$O/licenses/D3D12MA-NOTICES.txt"
+    cp "$SRC/crates/larp-ultrawide/CREDITS.txt" "$O/licenses/ultrawide-CREDITS.txt"
+    if [ "$(sha256sum "$RUNTIMES/d3dcompiler_47.dll" 2>/dev/null | cut -c1-64)" = "$D3DC_SHA" ]; then
+        cp "$RUNTIMES/d3dcompiler_47.dll" "$O/"
+    fi
+    { echo "cpu: $CPU"; echo "codegen-units: $CGU"; [ -z "$PGONOTE" ] || echo "pgo: $PGONOTE"; echo "rust: $CH"; echo "cargo-xwin: $("$TOOLS/bin/cargo-xwin" --version)"; echo "built: $(date '+%F %T')"; } >> "$O/SOURCE.txt"
+    # the one write to disk: the finished build, and its log beside the keep folder
+    rm -rf "$DEST.part"; cp -a "$O" "$DEST.part"; mv "$DEST.part" "$DEST"
+    mkdir -p "$KEEP/logs" && cp "$LOG" "$KEEP/logs/"
+    rm -rf "$O" "$B/vodka.profdata"
+    echo "built $SHA in RAM and put it in $DEST"
+    [ -f "$DEST/d3dcompiler_47.dll" ] || echo "no verified d3dcompiler_47.dll in $RUNTIMES: run linux/setup.sh --install-compiler in $DEST"
+    echo "next: vodka-update try, or swap"
+    ;;
+runtimes)
+    # get-runtimes.ps1 of the newest build (its pins match that build), read for DLSS, Streamline, FSR and SDL3 only:
+    # DLSSINT8 (dlssg_for_sm86) and MFG (MFG-Unlocker) are closed binaries and never installed.
+    PS=; for d in "$NEXT" "$LIVE" "$UP"; do [ -f "$d/scripts/get-runtimes.ps1" ] && { PS="$d/scripts/get-runtimes.ps1"; break; }; done
+    [ -n "$PS" ] || die "no get-runtimes.ps1 found"
+    ram_ready
+    D="$RAM/runtimes"; rm -rf "$D"; mkdir -p "$D"
+    python3 -I - "$PS" DLSS Streamline FSR SDL3 > "$D/plan" <<'EOF'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8-sig").read()
+bases = dict(re.findall(r"^\$(\w+) = '(https://[^']+)'", text, re.M))
+for comp in sys.argv[2:]:
+    m = re.search(r"^    %s = @\{\n(.*?)^    \}\n" % re.escape(comp), text, re.M | re.S)
+    if not m:
+        sys.exit("%s: not in %s" % (comp, sys.argv[1]))
+    body = m.group(1)
+    def field(k):
+        f = re.search(r"^\s+%s = (.+)$" % k, body, re.M)
+        return f.group(1).strip().strip("'\"") if f else "-"
+    base = re.sub(r"\$(\w+)", lambda v: bases.get(v.group(1), v.group(0)), field("Base"))
+    folder = field("Folder") if field("Folder") != "-" else comp.lower()
+    print("C", comp, folder, field("Archive"), field("ArchiveSha256").lower(), base)
+    for name, sha, src in re.findall(r"New-RuntimeFile '([^']+)' '([0-9A-Fa-f]{64})'(?: '([^']+)')?", body):
+        print("F", name, sha.lower(), src or name)
+EOF
+    comp=- archive=- base=- out=-
+    while read -r t a b c d e; do
+        if [ "$t" = C ]; then
+            comp=$a folder=$b archive=$c base=$e out="$D/$b"; mkdir -p "$out"; echo "$a: into $RUNTIMES/$folder"
+            if [ "$archive" != - ]; then
+                curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 -o "$D/$a.zip" "$archive"
+                [ "$(sha256sum "$D/$a.zip" | cut -c1-64)" = "$d" ] || die "$a: the archive is not the one get-runtimes.ps1 pins"
+            fi
+            continue
+        fi
+        mkdir -p "$(dirname "$out/$a")"
+        if [ "$archive" != - ]; then unzip -p "$D/$comp.zip" "$c" > "$out/$a"
+        else curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 -o "$out/$a" "$base/$c"; fi
+        [ "$(sha256sum "$out/$a" | cut -c1-64)" = "$b" ] || die "$folder/$a is not the file get-runtimes.ps1 pins"
+    done < "$D/plan"
+    mkdir -p "$RUNTIMES"
+    for f in $(awk '$1 == "C" { print $3 }' "$D/plan"); do
+        rm -rf "$RUNTIMES/$f.old"; [ ! -e "$RUNTIMES/$f" ] || mv "$RUNTIMES/$f" "$RUNTIMES/$f.old"
+        cp -a "$D/$f" "$RUNTIMES/$f" && rm -rf "$RUNTIMES/$f.old"
+    done
+    rm -rf "$D"
+    echo "runtimes in $RUNTIMES: $(ls "$RUNTIMES" | tr '\n' ' ')"
+    ;;
+try)
+    shift
+    [ -f "$NEXT/vodka.exe" ] || die "no build in $NEXT"
+    running && die "VODKA is running: close it first"
+    if [ -d "$SAVES" ]; then
+        mkdir -p "$BACKUPS"
+        BK="$BACKUPS/vodka-$(date +%Y%m%d-%H%M%S)-before-$(installed "$NEXT" | cut -c1-8).tar"
+        tar -cf "$BK" -C "$(dirname "$SAVES")" "$(basename "$SAVES")" && echo "saves backed up to $BK"
+    fi
+    VODKA_DIR="$NEXT" exec "$ROOT/bin/vodka-run" "$@"
+    ;;
+swap)
+    [ -f "$NEXT/vodka.exe" ] || die "no build in $NEXT"
+    running && die "VODKA is running: close it first"
+    if [ -d "$SAVES" ]; then
+        mkdir -p "$BACKUPS"
+        BK="$BACKUPS/vodka-$(date +%Y%m%d-%H%M%S)-before-$(installed "$NEXT" | cut -c1-8).tar"
+        tar -cf "$BK" -C "$(dirname "$SAVES")" "$(basename "$SAVES")" || die "the saves' backup failed: nothing swapped"
+        echo "saves backed up to $BK"
+    fi
+    rm -rf "$PREV"
+    [ ! -e "$LIVE" ] || mv "$LIVE" "$PREV"
+    mv "$NEXT" "$LIVE"
+    if [ -e "$PREV" ]; then echo "VODKA is now $(installed "$LIVE"); the one before ($(installed "$PREV")) is in $PREV"
+    else echo "VODKA is now $(installed "$LIVE")"; fi
+    ;;
+rollback)
+    [ -f "$PREV/vodka.exe" ] || die "no build in $PREV"
+    running && die "VODKA is running: close it first"
+    [ -e "$NEXT" ] && die "$NEXT is in the way"
+    mv "$LIVE" "$NEXT"; mv "$PREV" "$LIVE"
+    echo "VODKA is back to $(installed "$LIVE"); the newer build ($(installed "$NEXT")) is in $NEXT"
+    ;;
+*)
+    sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+esac

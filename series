@@ -1,0 +1,29 @@
+# applied in this order on v0.7.5 of skuza-oss/vodka
+patch patches/0001-larp-gpu-headroom-under-Wine-off-the-card-s-budget-L.patch   # ours: pr 1058's headroom rule on v0.7.2: a twelfth of the budget kept free under Wine (LARP_CARD_RESERVE_MB, LARP_CARD_BUDGET_MB)
+patch patches/0002-Recover-a-frame-batch-take-when-the-context-pool-is-.patch   the title's frame batch take waits for a context instead of failing
+patch patches/0003-pipeline-manifest-submission-grouping-switches-are-r.patch   # ours: the send-as-prepared switches are runtime-only
+patch patches/0004-gameinput-lines-added-to-the-input-script-while-the-.patch   # ours: lines added to LARP_INPUT_SCRIPT while running are played (menus driven live)
+patch patches/0005-larp-gpu-LARP_ALIAS_TILED-wine-lays-the-alias-pool-o.patch   # ours: LARP_ALIAS_TILED=wine, the alias pool as tiled resources sharing the title's pages under Wine
+patch patches/0006-larp-gpu-LARP_MIPS_LAND_MB-paces-the-landing-of-stre.patch
+patch patches/0007-larp-gpu-LARP_MIPS_CENSUS-logs-what-the-larger-mip-d.patch
+patch patches/0008-larp-gpu-the-landing-gate-stays-off-during-loads-LAR.patch
+patch patches/0009-larp-gpu-the-landing-gate-arms-after-the-first-load-.patch
+patch patches/0010-larp-gpu-the-landing-gate-arms-120-s-after-the-first.patch   # ours: LARP_MIPS_CENSUS=1 logs the larger mip drains; LARP_MIPS_LAND_MB=<n> paces mip reads by frame, armed 120 s after the first
+patch patches/0011-larp-gpu-LARP_LOG_PIPELINE_USE-logs-how-many-host-pi.patch   # ours: LARP_LOG_PIPELINE_USE=1 logs how many host pipelines are bound over time
+patch patches/0012-larp-gpu-LARP_COPIES_CARD_MB-caps-the-title-buffers-.patch   # ours: LARP_COPIES_CARD_MB caps the title buffers' copies kept on the card (default 1024); the rest stay in the PC's memory
+patch patches/0013-larp-gpu-dispatches-are-listed-like-draws-LARP_PRELO.patch   # ours: dispatched compute pipelines are listed like drawn ones; LARP_PRELOAD_USED_FIRST=1 queues the never used pipelines after the used ones are made
+patch patches/0014-perf-loader-patch-monitorx-mwaitx-in-place-on-hosts-.patch
+patch patches/0015-perf-loader-run-insertq-natively-where-it-first-faul.patch   # pr 1252@b09d97c6ebb1 on v0.7.5 (both lists kept): Intel hosts: patch monitorx/mwaitx and insertq in place instead of emulating each one (draft)
+patch patches/0016-larp-gpu-smaller-whole-buffers-where-reserved-ones-a.patch
+patch patches/0017-LARP_PIECES_WHOLE_MB-is-runtime-only.patch   # pr 1146@8100a2a783fd on v0.7.5 (both lists kept): Wine: smaller whole buffers where reserved ones are off (LARP_WINE_NO_SPARSE)
+patch patches/0018-fix-gpu-rt-under-Wine-wait-on-the-copy-stage-around-.patch   # ajussak/vodka e345757 on v0.7.5: under Wine, wait on the copy stage around ray-tracing structure copies
+patch patches/0019-fix-gpu-pre-create-streamed-texture-views-before-tit.patch
+patch patches/0020-fix-linux-default-DXVK_NVAPI_DRS_SETTINGS-shader-hea.patch   # pr 2769@7bb963e17911 on v0.7.5 (both lists kept): under Wine, streamed texture views are made before title slots take them (LARP_VIEW_AGE)
+patch patches/0021-lifecycle-LLVM-PGO-counters-are-flushed-at-the-title.patch   # pr 1228's counter flush at the title's end, compiled only into VODKA_PGO=generate builds
+patch patches/0022-gpu-keep-the-occlusion-query-heaps-of-dropped-host-l.patch   # ours: the occlusion query heap of a host list that goes is kept for the next one; it was made and freed every frame
+patch patches/0023-dstorage-keep-up-to-32-GiB-of-decoded-zlib-blocks-wh.patch   # ours: decoded zlib blocks are kept in all but 28 GiB of the RAM from 36 GiB on, 32 GiB at most (was 768 MiB)
+patch patches/0024-card-heap-layout-and-small-copies-in-the-memory-summ.patch   # ours: the memory summary says how full the card heaps are and what small copies waste
+patch patches/0025-gpu-small-copies-of-title-buffers-are-packed-into-sh.patch   # ours, after larp-more-better: small copies of title buffers packed into shared buffers (LARP_PACK_COPIES)
+patch patches/0026-gpu-the-mip-handles-copies-are-recorded-ahead-of-the.patch   # ours: the texture levels' copies of a burst are recorded by a thread as they land, not by the drain (LARP_MIPS_RECORD_AHEAD)
+patch patches/0027-gpu-the-mip-handles-uploads-go-to-a-copy-queue-as-th.patch   # ours: the uploads into textures not shown yet go to a copy queue as they land (LARP_MIPS_COPY_QUEUE)
+patch patches/0028-gpu-the-drains-uploads-go-to-the-copy-queue-too-its-.patch   # ours: the drains' own uploads go to the copy queue too; its lists are opened before a drain can wait for them

@@ -1,0 +1,475 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fsck691337 <370006849+fsck691337@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH 25/28] gpu: small copies of title buffers are packed into
+ shared buffers (LARP_PACK_COPIES)
+
+---
+ crates/larp-gpu/src/cardmem.rs         |   1 +
+ crates/larp-gpu/src/descriptor/host.rs |   4 +-
+ crates/larp-gpu/src/host.rs            |   4 +-
+ crates/larp-gpu/src/lib.rs             |   1 +
+ crates/larp-gpu/src/list.rs            |   3 +-
+ crates/larp-gpu/src/packslab.rs        | 199 +++++++++++++++++++++++++
+ crates/larp-gpu/src/shadow.rs          |  66 ++++++--
+ 7 files changed, 261 insertions(+), 17 deletions(-)
+ create mode 100644 crates/larp-gpu/src/packslab.rs
+
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 8c01953..3caa7d7 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -624,6 +624,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
+     tracing::info!(
+         buffer_heaps = %crate::heaps::card_layout(),
+         copies = %crate::ownedslab::layout(),
++        packed = %crate::packslab::layout(),
+         "card memory layout"
+     );
+     #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index f18b039..9bbc428 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -3944,7 +3944,7 @@ fn buffer_srv_on(
+         }
+         buffer.FirstElement += start / element;
+     }
+-    let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
++    let width = on_grid.as_ref().map_or_else(|| shadow.view_end(), |g| g.1);
+     let unit = if window.is_some() { 4 } else { element };
+     if window.is_none() {
+         buffer.NumElements = with_slack(buffer.NumElements, unit);
+@@ -4067,7 +4067,7 @@ fn buffer_uav_inner(
+         buffer.FirstElement += offset / element;
+     }
+     buffer.CounterOffsetInBytes = 0;
+-    let width = shadow.host_shape().0;
++    let width = shadow.view_end();
+     let unit = if window.is_some() { 4 } else { element };
+     if window.is_none() {
+         buffer.NumElements = with_slack(buffer.NumElements, unit);
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 4b65542..49826d3 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -8345,7 +8345,7 @@ impl Host {
+                     to: &send.copy.buffer,
+                     from: &send.upload,
+                     offset: send.offset,
+-                    at: 0,
++                    at: send.copy.base(),
+                     len: send.len,
+                 })
+                 .collect();
+@@ -8387,7 +8387,7 @@ impl Host {
+                 order_uav_inputs(&list, owned.iter().map(|send| &send.copy.buffer));
+                 // In the order they were made: a later one holds later bytes.
+                 for send in &owned {
+-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
++                    list.CopyBufferRegion(&send.copy.buffer, send.copy.base(), &send.upload, send.offset, send.len);
+                 }
+                 if !ahead {
+                     // Coalesced into the submission's `ExecuteCommandLists` batch:
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index fe576dc..3ac957d 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -36,6 +36,7 @@ pub mod cardmem;
+ mod hostmem;
+ mod poolheap;
+ mod ownedslab;
++mod packslab;
+ pub mod heapfeed;
+ /// What ends the host's render passes, counted.
+ #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 5551f51..64e5bec 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1258,7 +1258,8 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
+     // SAFETY: an open list; the ranges lie in the live buffers (checked
+     // above), which the list keeps.
+     unsafe {
+-        if std::sync::Arc::ptr_eq(&from, &to) {
++        // (Two small copies may share one: `crate::packslab`.)
++        if from.buffer == to.buffer {
+             // One buffer: through one of the list's own.
+             use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+             let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
+diff --git a/crates/larp-gpu/src/packslab.rs b/crates/larp-gpu/src/packslab.rs
+new file mode 100644
+index 0000000..23422c5
+--- /dev/null
++++ b/crates/larp-gpu/src/packslab.rs
+@@ -0,0 +1,199 @@
++//! Host copies of small title buffers packed into shared buffers.
++//!
++//! A buffer of its own takes 64 KiB whatever it holds. On a Series X scene
++//! some 6,100 copies of at most 48 KiB took 381 MB of the card's memory for
++//! 16 MB of bytes. Here each is a slice of a 1 MiB buffer shared with
++//! others. (The idea and the alignment are larp-more-better's `directslab`.)
++//!
++//! **A slice is never used again.** Views, lists and submissions hold the
++//! shared buffer itself, as they held a copy's own, so it stays until the
++//! last of them lets it go, and with no range handed out twice nothing has
++//! to say which slice a late reader still reads. A slice so starts zeroed
++//! too, as a committed buffer does. What a slice that lives on keeps of its
++//! buffer is bounded as `crate::ownedslab` bounds it ([`may_grow`]).
++//!
++//! **Nothing may take a copy's buffer to start at the copy.** Offsets in it
++//! come from `Shadow::offset` and `Shadow::offset_in`, and views end at
++//! `Shadow::view_end`, not at the buffer's end.
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex};
++
++use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
++
++/// The bytes of a shared buffer.
++const SLAB: u64 = 1 << 20;
++/// What slices start on and are rounded to: constant views want 256 bytes,
++/// texture rows 512, raw views 16, typed ones their element (12 the odd one).
++const ALIGN: u64 = 1536;
++/// The largest copy packed.
++const MOST: u64 = 48 << 10;
++/// What the buffers kept may hold past twice the slices alive.
++const SLACK: u64 = 32 << 20;
++
++/// Whose copies a shared buffer holds. Apart: the card only reads the first.
++#[derive(Clone, Copy)]
++pub(crate) enum Kind {
++    /// Buffer objects the CPU writes (`Shadow::uploaded_copy`).
++    Object,
++    /// Buffers taken from the write-combined heap (`Shadow::owned_copy`).
++    Taken,
++}
++
++struct Counts {
++    copies: AtomicU64,
++    live: AtomicU64,
++    kept: AtomicU64,
++}
++
++impl Counts {
++    const fn new() -> Self {
++        Self { copies: AtomicU64::new(0), live: AtomicU64::new(0), kept: AtomicU64::new(0) }
++    }
++}
++
++/// A shared buffer's share of `Counts::kept`.
++struct Book(&'static Counts);
++
++impl Drop for Book {
++    fn drop(&mut self) {
++        self.0.kept.fetch_sub(SLAB, Relaxed);
++    }
++}
++
++/// A copy's slice, kept with the copy.
++pub(crate) struct Packed {
++    book: Arc<Book>,
++    /// Where it starts in the shared buffer, and its bytes.
++    pub(crate) at: u64,
++    pub(crate) bytes: u64,
++}
++
++impl Drop for Packed {
++    fn drop(&mut self) {
++        self.book.0.copies.fetch_sub(1, Relaxed);
++        self.book.0.live.fetch_sub(self.bytes, Relaxed);
++    }
++}
++
++struct Now<B> {
++    buffer: B,
++    next: u64,
++    book: Arc<Book>,
++}
++
++fn may_grow(live: u64, kept: u64, bytes: u64) -> bool {
++    kept + SLAB <= (live + bytes) * 2 + SLACK
++}
++
++/// A slice for `len` bytes of the buffer filled now, or of one `make` makes;
++/// with it the buffer it replaced, to be let go with no lock held.
++fn cut<B: Clone>(
++    now: &mut Option<Now<B>>,
++    counts: &'static Counts,
++    len: u64,
++    make: impl FnOnce() -> Option<B>,
++) -> (Option<(B, Packed)>, Option<Now<B>>) {
++    if len == 0 || len > MOST {
++        return (None, None);
++    }
++    let bytes = len.next_multiple_of(ALIGN);
++    let mut gone = None;
++    if now.as_ref().is_none_or(|n| n.next + bytes > SLAB) {
++        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
++            return (None, None);
++        }
++        let Some(buffer) = make() else { return (None, None) };
++        counts.kept.fetch_add(SLAB, Relaxed);
++        gone = now.replace(Now { buffer, next: 0, book: Arc::new(Book(counts)) });
++    }
++    let Some(n) = now.as_mut() else { return (None, gone) };
++    let at = n.next;
++    n.next += bytes;
++    counts.copies.fetch_add(1, Relaxed);
++    counts.live.fetch_add(bytes, Relaxed);
++    (Some((n.buffer.clone(), Packed { book: n.book.clone(), at, bytes })), gone)
++}
++
++static COUNTS: [Counts; 2] = [const { Counts::new() }; 2];
++static NOW: [Mutex<Option<Now<ID3D12Resource>>>; 2] = [const { Mutex::new(None) }; 2];
++
++/// A zeroed slice for a copy of `len` bytes; `None`: the copy takes a buffer
++/// of its own, as before (`LARP_PACK_COPIES=0`: all do).
++pub(crate) fn place(kind: Kind, len: u64) -> Option<(ID3D12Resource, Packed)> {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if len > MOST || !crate::perf_flags::env_bool(&ON, "LARP_PACK_COPIES", "small copies packed into shared buffers") {
++        return None;
++    }
++    let host = crate::host::host()?;
++    let (out, gone) = {
++        let mut now = NOW[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
++        cut(&mut now, &COUNTS[kind as usize], len, || {
++            let buffer = match kind {
++                Kind::Object => host.uav_buffer(crate::hostmem::Pool::Copies, SLAB)?,
++                Kind::Taken => host.owned_title_buffer(SLAB, None)?,
++            };
++            crate::host::name(&buffer, || "small copies, packed".into());
++            Some(buffer)
++        })
++    };
++    drop(gone);
++    out
++}
++
++/// In words, for the card memory summary.
++pub(crate) fn layout() -> String {
++    let one = |kind: Kind| {
++        let c = &COUNTS[kind as usize];
++        format!("{} in {} KB of {} MB", c.copies.load(Relaxed), c.live.load(Relaxed) >> 10, c.kept.load(Relaxed) >> 20)
++    };
++    format!("objects {}; taken {}", one(Kind::Object), one(Kind::Taken))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn slices_suit_every_view_and_are_never_handed_out_twice() {
++        for unit in [512, 256, 16, 12, 8, 4] {
++            assert_eq!(ALIGN % unit, 0);
++        }
++        static C: Counts = Counts::new();
++        let mut now = None;
++        let mut made = 0;
++        let mut seen = std::collections::HashSet::new();
++        for len in (1..=MOST).step_by(997).cycle().take(2000) {
++            let (slice, _) = cut(&mut now, &C, len, || {
++                made += 1;
++                Some(made)
++            });
++            let (buffer, packed) = slice.unwrap();
++            assert!(packed.at.is_multiple_of(ALIGN) && packed.bytes >= len && packed.at + packed.bytes <= SLAB);
++            for unit in (packed.at..packed.at + packed.bytes).step_by(ALIGN as usize) {
++                assert!(seen.insert((buffer, unit)));
++            }
++            // Let go at once: its range still does not come back.
++        }
++        assert_eq!((C.copies.load(Relaxed), C.live.load(Relaxed)), (0, 0));
++        drop(now);
++        assert_eq!(C.kept.load(Relaxed), 0);
++    }
++
++    #[test]
++    fn large_copies_and_thin_buffers_are_refused() {
++        static C: Counts = Counts::new();
++        let mut now = None::<Now<u32>>;
++        assert!(cut(&mut now, &C, 0, || Some(1)).0.is_none());
++        assert!(cut(&mut now, &C, MOST + 1, || Some(1)).0.is_none());
++        assert!(cut(&mut now, &C, 1, || None).0.is_none());
++        // One small slice left alive in each buffer: growth stops.
++        let mut held = Vec::new();
++        while let (Some((_, packed)), _) = cut(&mut now, &C, 1, || Some(1)) {
++            now.as_mut().unwrap().next = SLAB;
++            held.push(packed);
++            assert!(held.len() < 100);
++        }
++        assert!(C.kept.load(Relaxed) <= SLACK + SLAB);
++    }
++}
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 10980f4..6424d73 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -169,6 +169,9 @@ pub(crate) struct Shadow {
+     held: crate::finals::Held,
+     /// Its place in a heap shared with other copies (`crate::ownedslab`).
+     slab: Option<crate::ownedslab::Placed>,
++    /// Its slice of a buffer shared with other small copies
++    /// (`crate::packslab`): `buffer` then does not start at the copy.
++    packed: Option<crate::packslab::Packed>,
+     pub(crate) place: crate::cardmem::placeline::Mark,
+ }
+ 
+@@ -2203,9 +2206,21 @@ impl Shadow {
+         (self.start, self.len)
+     }
+ 
+-    /// The offset of a title address in the copy, if it lies in it.
++    /// Where the copy starts in its host buffer.
++    pub(crate) fn base(&self) -> u64 {
++        self.packed.as_ref().map_or(0, |p| p.at)
++    }
++
++    /// Where views of the copy end in its host buffer: the buffer's end, or
++    /// the slice's of a packed copy.
++    pub(crate) fn view_end(&self) -> u64 {
++        self.packed.as_ref().map_or_else(|| self.host_shape().0, |p| p.at + p.bytes)
++    }
++
++    /// The offset of a title address in the host buffer, if it lies in the
++    /// copy.
+     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
+-        address.checked_sub(self.start).filter(|&at| at < self.len)
++        address.checked_sub(self.start).filter(|&at| at < self.len).map(|at| self.base() + at)
+     }
+ 
+     /// Bytes from a title address to the buffer's end.
+@@ -2218,7 +2233,11 @@ impl Shadow {
+     /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
+     /// has room past the title's last byte.
+     pub(crate) fn room(&self, address: u64) -> u64 {
+-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
++        let width = match &self.packed {
++            Some(packed) => packed.bytes,
++            None if self.owned => self.len.next_multiple_of(1 << 16),
++            None => self.len,
++        };
+         (self.start + width).saturating_sub(address)
+     }
+ 
+@@ -2270,9 +2289,9 @@ impl Shadow {
+         self.window
+     }
+ 
+-    /// Offset of a title address from the buffer's start.
++    /// Offset of a title address from the host buffer's start.
+     pub(crate) fn offset(&self, address: u64) -> u64 {
+-        address - self.start
++        self.base() + (address - self.start)
+     }
+ 
+     /// Brings `len` bytes at `address` up to date when `list` is submitted,
+@@ -2440,6 +2459,7 @@ impl Shadow {
+             readback: None,
+             held: Default::default(),
+             slab: None,
++            packed: None,
+             place: crate::cardmem::placeline::Mark::new(),
+         }
+     }
+@@ -2481,6 +2501,8 @@ impl Shadow {
+     /// placed before (`crate::ownedslab`), so it is still zeroed.
+     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
+         let size = len.next_multiple_of(1 << 16);
++        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
++        let readback = taken.then(|| crate::copyback::readbacks::of(start as usize, len as usize)).flatten();
+         let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
+             let buffer = match &place {
+                 crate::poolheap::Where::Placed(heap, offset) => host()?
+@@ -2498,6 +2520,15 @@ impl Shadow {
+         // Else placed with other copies (`crate::ownedslab`), zeroed as a
+         // committed buffer is.
+         let mut slab = None;
++        // A small taken buffer's: packed with others (`crate::packslab`). Not
++        // a readback object's, whose ranges are its buffer's own.
++        let mut packed = None;
++        let pooled = pooled.or_else(|| {
++            let small = taken && readback.is_none();
++            let (buffer, slice) = small.then(|| crate::packslab::place(crate::packslab::Kind::Taken, len)).flatten()?;
++            packed = Some(slice);
++            Some(buffer)
++        });
+         let pooled = pooled.or_else(|| {
+             let (heap, offset, mut placed) = crate::ownedslab::place(size)?;
+             placed.small(len);
+@@ -2511,15 +2542,18 @@ impl Shadow {
+             Some(buffer) => buffer,
+             None => host()?.owned_title_buffer(size, None)?,
+         };
+-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
++        if packed.is_none() {
++            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
++        }
+         // SAFETY: a live buffer.
+-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
++        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + packed.as_ref().map_or(0, |p| p.at);
+         let mut shadow = Shadow::new_with_tracking(buffer, std::ptr::null_mut(), gpu, start, len, false);
+         *shadow.watched.get_mut() = NOT_WATCHED;
+         shadow.window = window;
+         shadow.owned = true;
+         shadow.slab = slab;
+-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
++        shadow.packed = packed;
++        shadow.taken = taken;
+         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+         if window {
+@@ -2528,7 +2562,7 @@ impl Shadow {
+         if shadow.taken {
+             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
+             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
++            shadow.readback = readback;
+         }
+         tracing::trace!(
+             start = format_args!("{start:#x}"),
+@@ -2708,8 +2742,13 @@ impl Shadow {
+         } else {
+             None
+         };
++        // A small one's: packed with others (`crate::packslab`).
++        let small = direct.is_none() && crate::copyback::readbacks::of(start as usize, len as usize).is_none();
++        let packed = small.then(|| crate::packslab::place(crate::packslab::Kind::Object, len)).flatten();
++        let (packed_buffer, packed) = packed.unzip();
+         let (buffer, object_direct, slab) = match direct {
+             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
++            None if let Some(buffer) = packed_buffer => (buffer, None, None),
+             None => match crate::ownedslab::shadow_buffer(size, false) {
+                 Some((buffer, mut placed)) => {
+                     placed.small(len);
+@@ -2718,15 +2757,18 @@ impl Shadow {
+                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+             },
+         };
+-        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
++        if packed.is_none() {
++            crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
++        }
+         // SAFETY: a live buffer.
+-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
++        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + packed.as_ref().map_or(0, |p| p.at);
+         let mut shadow = Shadow::new_with_tracking(buffer, std::ptr::null_mut(), gpu, start, len, false);
+         *shadow.watched.get_mut() = NOT_WATCHED;
+         shadow.owned = true;
+         shadow.uploaded = Some(object);
+         shadow.object_direct = object_direct;
+         shadow.slab = slab;
++        shadow.packed = packed;
+         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+         Some(shadow)
+@@ -4546,7 +4588,7 @@ pub(crate) enum Upload {
+ 
+ /// An upload of title memory to a copy in the card's memory, waiting for
+ /// the next submission ([`owned_sends`]): the caller copies `len` bytes
+-/// from `offset` in `upload` to the start of `copy` ahead of the
++/// from `offset` in `upload` to where `copy` starts in its buffer ahead of the
+ /// submission's lists.
+ pub(crate) struct OwnedSend {
+     pub(crate) copy: Arc<Shadow>,
